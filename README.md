@@ -12,7 +12,7 @@ Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fi
 | BDT budgets & atomic reserve/settle | Monthly `Asia/Dhaka` `budget_periods`, pre-call reserve, post-call settle, abandoned-reservation release | `test_acc_07_fail_04_log_06_budget.py`, `test_test_03_isolation_and_concurrency.py`, `loadtests/test_budget_race_4w.py` |
 | PII masking & secret rejection | Regex/context masking for mobile numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py` (template data from `data/generate.py`) |
 | Pattern-based prompt-injection check | Regex/keyword classifier (`clear_attack` blocked `400`, `uncertain` flagged and logged) | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py` (`2/9` attacks missed, `0/6` benign false-blocked) |
-| Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Gatewise-Cache: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
+| Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Cache-Safe: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
 | Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; HTTP adapters for OpenAI/Anthropic/Gemini/local URLs | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (mock provider and `httpx.MockTransport` only) |
 | Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
 | GPG-encrypted PostgreSQL backups | `scripts/backup_pg.sh` & `scripts/restore_pg.sh` | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
@@ -157,7 +157,18 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" 
   -Headers @{ Authorization = "Bearer $($key.api_key)" } -ContentType "application/json" `
   -Body '{"model":"mock-model","messages":[{"role":"user","content":"Hello, what is the fee?"}],"max_tokens":64}' | ConvertTo-Json -Depth 5
 
-# 4. Start and open Grafana (username: admin, password: your GRAFANA_ADMIN_PASSWORD)
+# 4. Cache opt-in example: same request twice with X-Cache-Safe: true (miss then hit)
+# First call (cache miss): usage.total_tokens > 0
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" `
+  -Headers @{ Authorization = "Bearer $($key.api_key)"; "X-Cache-Safe" = "true" } -ContentType "application/json" `
+  -Body '{"model":"mock-model","messages":[{"role":"user","content":"What is the send-money fee?"}],"max_tokens":64}' | ConvertTo-Json -Depth 5
+
+# Second call (cache hit): usage.total_tokens == 0
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" `
+  -Headers @{ Authorization = "Bearer $($key.api_key)"; "X-Cache-Safe" = "true" } -ContentType "application/json" `
+  -Body '{"model":"mock-model","messages":[{"role":"user","content":"What is the send-money fee?"}],"max_tokens":64}' | ConvertTo-Json -Depth 5
+
+# 5. Start and open Grafana (username: admin, password: your GRAFANA_ADMIN_PASSWORD)
 docker compose --profile stage3 up -d grafana
 Start-Process "http://127.0.0.1:3000"
 ```
