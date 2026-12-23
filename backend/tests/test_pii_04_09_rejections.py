@@ -105,7 +105,12 @@ def test_pii_04_09_chat_rejects_secrets_images_files_and_tools(
 
     team_id = client.post(
         "/admin/teams",
-        json={"name": team_name, "budget_limit_bdt": "1000"},
+        json={
+            "name": team_name,
+            "budget_limit_bdt": "1000",
+            "allowed_providers": ["mock"],
+            "allowed_models": ["mock-model"],
+        },
         headers=admin_headers,
     ).json()["id"]
     app_id = client.post(

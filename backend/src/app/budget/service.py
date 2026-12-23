@@ -1,14 +1,16 @@
 """Atomic PostgreSQL budget reservations in BDT (ACC-07, FAIL-04, LOG-06)."""
 
+import math
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.config import Settings
 from app.db.models import BudgetPeriod, BudgetReservation, Team
 from app.errors import GatewayError
 
@@ -144,3 +146,34 @@ async def release_abandoned_reservations(
     if stale_rows:
         await session.commit()
     return len(stale_rows)
+
+
+def total_provider_timeout_seconds(settings: Settings) -> float:
+    """Return total max seconds a request may spend in provider attempts."""
+    max_attempts = 1 + max(0, settings.max_retries)
+    return settings.provider_timeout_seconds * max_attempts
+
+
+def validate_abandoned_max_age_minutes(
+    max_age_minutes: int,
+    settings: Settings,
+) -> int:
+    """Reject max_age_minutes <= 0 or shorter than total provider timeout."""
+    if max_age_minutes <= 0 or max_age_minutes * 60 < total_provider_timeout_seconds(
+        settings
+    ):
+        raise GatewayError(status_code=400, code="invalid_request")
+    return max_age_minutes
+
+
+async def sweep_abandoned_reservations(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    *,
+    now_utc: datetime | None = None,
+) -> int:
+    """Run one automatic abandoned-reservation release pass (ACC-07)."""
+    min_minutes = max(10, math.ceil(total_provider_timeout_seconds(settings) / 60))
+    cutoff = (now_utc or datetime.now(UTC)) - timedelta(minutes=min_minutes)
+    async with session_factory() as session:
+        return await release_abandoned_reservations(session, cutoff)

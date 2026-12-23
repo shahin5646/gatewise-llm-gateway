@@ -108,6 +108,16 @@ Check user input and document text (INJ-01). Start with written patterns in Engl
 
 No table stores prompt or reply text (LOG-02). The semantic cache does store replies; restrict access to it (PII-08).
 
+### Access control, retention and encrypted backups (PII-08, LOG-07)
+
+- **Network & auth (PII-08):** PostgreSQL, Redis, Qdrant and Grafana bind to `127.0.0.1` only. `POSTGRES_PASSWORD`, `REDIS_PASSWORD` and `QDRANT_API_KEY` are required from environment variables.
+- **Log retention (LOG-07):** `LOG_RETENTION_DAYS` defaults to `90` and rejects values below `31` so current budget-month rows are never deleted. A background task purges expired `request_logs` (cascading to `provider_attempts`) at startup and every 24 hours in UTC, skipping requests that are still running or have unsettled budget reservations.
+- **Encrypted backups (PII-08):** `scripts/backup_postgres.sh` (`BACKUP_RETENTION_DAYS=14`) streams `pg_dump` through `gzip` and `gpg` public-key encryption (keeping the private key off the server) so no unencrypted dump touches disk. Old backups are deleted only after a new backup succeeds. Qdrant is excluded because it holds cache data only.
+- **Restore steps (off-server or recovery host with private key):**
+  1. Decrypt and decompress to `psql` without writing an unencrypted SQL file to disk:
+     `gpg --decrypt backups/gatewise_pg_<timestamp>.sql.gz.gpg | gzip -dc | docker compose exec -T postgres psql -U gateway -d gateway`
+  2. Verify row counts in `teams`, `budget_periods`, and `request_logs`.
+
 ## 10. Open decisions
 
 | # | Question | Default until decided |

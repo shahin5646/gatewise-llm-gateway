@@ -5,7 +5,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -37,6 +37,7 @@ from app.db.models import ApiKey, App, BudgetPeriod, Team
 from app.errors import GatewayError
 from app.main import create_app
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
+from app.providers import adapter as provider_adapter
 from app.providers.mock import MockProviderResult
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -104,7 +105,13 @@ async def test_acc_07_missing_exchange_rate_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dummy_auth = AuthenticatedApp(
-        team=Team(id=uuid.uuid4(), name="t", budget_limit_bdt=Decimal("100")),
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("100"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
         app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
         api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
     )
@@ -127,7 +134,7 @@ async def test_acc_07_missing_exchange_rate_fails_closed(
             request_id=str(uuid.uuid4()),
             body_bytes=32,
             settings=Settings(usd_to_bdt_rate=None),
-            session=AsyncMock(),
+            session=AsyncMock(add=MagicMock()),
         )
     assert exc_info.value.status_code == 503
     assert exc_info.value.code == "check_unavailable"
@@ -139,7 +146,13 @@ async def test_acc_07_bad_reply_settles_billed_cost_and_provider_error_settles_r
 ) -> None:
     rate = Decimal("100.00")
     dummy_auth = AuthenticatedApp(
-        team=Team(id=uuid.uuid4(), name="t", budget_limit_bdt=Decimal("100")),
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("100"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
         app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
         api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
     )
@@ -164,7 +177,7 @@ async def test_acc_07_bad_reply_settles_billed_cost_and_provider_error_settles_r
 
     # 1. Provider returned usage, then 502 bad_reply -> must settle billed cost, not 0
     monkeypatch.setattr(
-        pipeline,
+        provider_adapter,
         "call_mock_provider",
         AsyncMock(
             return_value=MockProviderResult(
@@ -185,14 +198,14 @@ async def test_acc_07_bad_reply_settles_billed_cost_and_provider_error_settles_r
             request_id=str(uuid.uuid4()),
             body_bytes=32,
             settings=Settings(usd_to_bdt_rate=rate),
-            session=AsyncMock(),
+            session=AsyncMock(add=MagicMock()),
         )
     assert bad_err.value.status_code == 502
     assert settled[-1] == compute_cost_bdt(10, 5, rate)
 
     # 2. Provider failed with unknown usage -> must settle full reserved amount
     monkeypatch.setattr(
-        pipeline,
+        provider_adapter,
         "call_mock_provider",
         AsyncMock(side_effect=RuntimeError("provider_disconnect")),
     )
@@ -206,7 +219,7 @@ async def test_acc_07_bad_reply_settles_billed_cost_and_provider_error_settles_r
             request_id=str(uuid.uuid4()),
             body_bytes=32,
             settings=Settings(usd_to_bdt_rate=rate),
-            session=AsyncMock(),
+            session=AsyncMock(add=MagicMock()),
         )
     assert settled[-1] == reserved_bdt
 
@@ -241,7 +254,12 @@ async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend() -> None:
         ) as async_client:
             team_resp = await async_client.post(
                 "/admin/teams",
-                json={"name": team_name, "budget_limit_bdt": str(budget_limit)},
+                json={
+                    "name": team_name,
+                    "budget_limit_bdt": str(budget_limit),
+                    "allowed_providers": ["mock"],
+                    "allowed_models": ["mock-model"],
+                },
                 headers=admin_headers,
             )
             team_id = team_resp.json()["id"]
@@ -316,6 +334,8 @@ async def test_acc_07_abandoned_reservation_released_via_admin() -> None:
                 id=team_id,
                 name=f"abandoned-{uuid.uuid4().hex[:8]}",
                 budget_limit_bdt=Decimal("10.000000"),
+                allowed_providers=["mock"],
+                allowed_models=["mock-model"],
             )
             session.add(team)
             await session.commit()

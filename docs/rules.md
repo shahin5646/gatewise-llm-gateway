@@ -145,7 +145,7 @@ flowchart TD
 
 ## Routing and failover
 
-- [ ] **RTE-01** Give each team an allowed provider list that backups also follow. #stage1
+- [ ] **RTE-01** Give each team an allowed provider and model list that backups also follow. #stage1
   *Why: failover can send data somewhere unapproved.*
 - [ ] **RTE-02** Treat embedding and checker calls like any provider call: allowed list, budget and logging. #stage2
   *Why: they can also send data out and cost money.*
@@ -251,9 +251,10 @@ Set each one before testing it.
 | Cache expiry | CAC-07 | TBD |
 | Rate and request size limits | ACC-06 | 60 requests/min per app; 65536 bytes max request |
 | Maximum output length | ACC-08 | 1024 tokens |
-| Retry limit and timeouts | RTE-04 | TBD |
+| Retry limit and timeouts | RTE-04 | 1 retry (max 2 attempts), 30s timeout |
 | Budget period | LOG-06 | calendar month, resets 00:00 on the 1st, Asia/Dhaka |
-| Log retention | LOG-07 | TBD |
+| Log retention | LOG-07 | 90 days (min 31 days; unsettled requests skipped; automatic UTC purge at startup and every 24h) |
+| Backup retention | PII-08 | 14 days (GPG public-key encrypted PostgreSQL dumps; Qdrant excluded) |
 
 ---
 

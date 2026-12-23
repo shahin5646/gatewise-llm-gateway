@@ -128,7 +128,12 @@ def test_acc_11_admin_lifecycle_and_db_app_key_rejected(
     with caplog.at_level(logging.INFO):
         team_resp = client.post(
             "/admin/teams",
-            json={"name": team_name, "budget_limit_bdt": "1000"},
+            json={
+                "name": team_name,
+                "budget_limit_bdt": "1000",
+                "allowed_providers": ["mock"],
+                "allowed_models": ["mock-model"],
+            },
             headers=admin_headers,
         )
         assert team_resp.status_code == 201

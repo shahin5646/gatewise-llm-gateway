@@ -4,19 +4,26 @@ services:
     environment:
       POSTGRES_USER: gateway
       POSTGRES_DB: gateway
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
     ports: ["127.0.0.1:5432:5432"]
     volumes: ["pgdata:/var/lib/postgresql/data"]
 
   redis:
     image: redis:7.4.2
-    command: ["redis-server", "--appendonly", "yes"]
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:?REDIS_PASSWORD is required}
     ports: ["127.0.0.1:6379:6379"]
     volumes: ["redisdata:/data"]
 
   qdrant:
     image: qdrant/qdrant:v1.15.1
     profiles: [stage2, stage3]
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
     ports: ["127.0.0.1:6333:6333"]
     volumes: ["qdrantdata:/qdrant/storage"]
 

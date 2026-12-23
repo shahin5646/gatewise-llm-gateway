@@ -4,7 +4,7 @@ import json
 import uuid
 from decimal import Decimal
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -14,6 +14,7 @@ from app.config import Settings
 from app.db.models import ApiKey, App, Team
 from app.masking import mask_messages, restore_placeholders
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
+from app.providers import adapter as provider_adapter
 from app.providers.mock import MockProviderResult
 
 GOLDEN_YAML = (
@@ -68,7 +69,13 @@ async def test_pii_05_06_pipeline_masks_before_provider_and_restores(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dummy_auth = AuthenticatedApp(
-        team=Team(id=uuid.uuid4(), name="t", budget_limit_bdt=Decimal("1000")),
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("1000"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
         app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
         api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
     )
@@ -99,7 +106,7 @@ async def test_pii_05_06_pipeline_masks_before_provider_and_restores(
             completion_tokens=3,
         )
 
-    monkeypatch.setattr(pipeline, "call_mock_provider", _fake_provider)
+    monkeypatch.setattr(provider_adapter, "call_mock_provider", _fake_provider)
 
     request_text = "What does [PHONE_1] mean for 01300000001?"
     resp = await run_chat_pipeline(
@@ -111,7 +118,7 @@ async def test_pii_05_06_pipeline_masks_before_provider_and_restores(
         request_id=str(uuid.uuid4()),
         body_bytes=64,
         settings=Settings(usd_to_bdt_rate=Decimal("100")),
-        session=AsyncMock(),
+        session=AsyncMock(add=MagicMock()),
     )
 
     assert len(seen_messages) == 1

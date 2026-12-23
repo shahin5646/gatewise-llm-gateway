@@ -5,6 +5,7 @@ requires-python = ">=3.12"
 dependencies = [
     "alembic==1.20.1",
     "fastapi==0.168.1",
+    "httpx==0.29.0",
     "psycopg[binary]==3.3.10",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",

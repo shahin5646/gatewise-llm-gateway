@@ -3,6 +3,7 @@
 import uuid
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import AsyncMock
 from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
@@ -14,6 +15,7 @@ from psycopg import sql
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app import pipeline
 from app.config import (
     Settings,
     assert_test_database_url,
@@ -52,7 +54,10 @@ def _ensure_test_db() -> str:
     return test_url
 
 
-def test_acc_01_chat_rejects_missing_bearer_header() -> None:
+def test_acc_01_chat_rejects_missing_bearer_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pipeline, "record_request_log", AsyncMock(return_value=None))
     client = TestClient(create_app(Settings()))
     response = client.post(
         "/v1/chat/completions",
@@ -91,7 +96,12 @@ def test_ord_01_chat_valid_key_gets_reply_and_revoked_key_gets_401() -> None:
 
     team_id = client.post(
         "/admin/teams",
-        json={"name": team_name, "budget_limit_bdt": "1000"},
+        json={
+            "name": team_name,
+            "budget_limit_bdt": "1000",
+            "allowed_providers": ["mock"],
+            "allowed_models": ["mock-model"],
+        },
         headers=admin_headers,
     ).json()["id"]
     app_id = client.post(

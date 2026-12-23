@@ -10,6 +10,7 @@ class MockProviderResult(BaseModel):
     content: str
     prompt_tokens: int
     completion_tokens: int
+    finish_reason: str = "stop"
 
 
 async def call_mock_provider(

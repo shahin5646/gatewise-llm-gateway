@@ -5,8 +5,10 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import (
+    JSON,
     DateTime,
     ForeignKey,
+    Integer,
     Numeric,
     String,
     UniqueConstraint,
@@ -26,6 +28,9 @@ class Team(Base):
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(120), unique=True, nullable=False)
     budget_limit_bdt: Mapped[Decimal] = mapped_column(Numeric(16, 6), nullable=False)
+    # RTE-01: each team has an explicit allowed provider and model list.
+    allowed_providers: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    allowed_models: Mapped[list[str]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -101,6 +106,67 @@ class BudgetReservation(Base):
     request_id: Mapped[str] = mapped_column(String(64), nullable=False)
     reserved_bdt: Mapped[Decimal] = mapped_column(Numeric(16, 6), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="reserved")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class RequestLog(Base):
+    """Per-request audit and cost log without prompt/reply text (LOG-01..LOG-05)."""
+
+    __tablename__ = "request_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("teams.id", ondelete="SET NULL"), nullable=True
+    )
+    app_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("apps.id", ondelete="SET NULL"), nullable=True
+    )
+    model: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    latency_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_bdt: Mapped[Decimal] = mapped_column(
+        Numeric(16, 6), nullable=False, default=Decimal("0")
+    )
+    input_usd_per_1m: Mapped[Decimal | None] = mapped_column(
+        Numeric(16, 6), nullable=True
+    )
+    output_usd_per_1m: Mapped[Decimal | None] = mapped_column(
+        Numeric(16, 6), nullable=True
+    )
+    usd_to_bdt_rate: Mapped[Decimal | None] = mapped_column(
+        Numeric(16, 6), nullable=True
+    )
+    cache_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="miss"
+    )
+    status_code: Mapped[int] = mapped_column(Integer, nullable=False)
+    reject_reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ProviderAttempt(Base):
+    """Per-attempt provider outcome and token log (LOG-03)."""
+
+    __tablename__ = "provider_attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    request_log_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("request_logs.id", ondelete="CASCADE"), nullable=False
+    )
+    request_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(120), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    status_code: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

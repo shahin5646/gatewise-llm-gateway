@@ -3,17 +3,20 @@
 import asyncio
 import logging
 import sys
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Request
 from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import Message, Receive, Scope, Send
 
 from app.admin import admin_router
+from app.budget import sweep_abandoned_reservations
 from app.config import Settings, get_settings
-from app.db.session import get_db_session
+from app.db.session import build_async_engine, get_db_session
 from app.errors import (
     configure_access_log_filter,
     error_response,
@@ -26,9 +29,78 @@ from app.pipeline import (
     ChatCompletionResponse,
     run_chat_pipeline,
 )
+from app.request_log import run_log_retention_purge
 
 API_V1_PREFIX = "/v1"
+ABANDONED_SWEEP_INTERVAL_SECONDS = 60
+LOG_RETENTION_INTERVAL_SECONDS = 86400
 logger = logging.getLogger(__name__)
+
+
+async def _abandoned_sweep_loop(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    """Periodically release abandoned budget reservations (ACC-07)."""
+    while True:
+        await asyncio.sleep(ABANDONED_SWEEP_INTERVAL_SECONDS)
+        try:
+            await sweep_abandoned_reservations(session_factory, settings)
+        except Exception as exc:
+            logger.warning(
+                "abandoned_sweep_failed exc_type=%s",
+                type(exc).__name__,
+            )
+
+
+async def _log_retention_loop(
+    session_factory: async_sessionmaker[AsyncSession],
+    settings: Settings,
+) -> None:
+    """Purge expired logs at startup and every 24 hours in UTC (LOG-07)."""
+    while True:
+        try:
+            await run_log_retention_purge(session_factory, settings)
+        except Exception as exc:
+            logger.warning(
+                "log_retention_purge_failed exc_type=%s",
+                type(exc).__name__,
+            )
+        await asyncio.sleep(LOG_RETENTION_INTERVAL_SECONDS)
+
+
+@asynccontextmanager
+async def _app_lifespan(application: FastAPI) -> AsyncIterator[None]:
+    """Start automatic background tasks when DB is configured."""
+    active_settings: Settings = application.state.settings
+    sweep_task: asyncio.Task[None] | None = None
+    retention_task: asyncio.Task[None] | None = None
+    if active_settings.database_url:
+        if getattr(application.state, "session_factory", None) is None:
+            engine = build_async_engine(active_settings.database_url)
+            application.state.db_engine = engine
+            application.state.session_factory = async_sessionmaker(
+                engine, expire_on_commit=False
+            )
+        sweep_task = asyncio.create_task(
+            _abandoned_sweep_loop(application.state.session_factory, active_settings)
+        )
+        retention_task = asyncio.create_task(
+            _log_retention_loop(application.state.session_factory, active_settings)
+        )
+    try:
+        yield
+    finally:
+        for task in (sweep_task, retention_task):
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+        db_engine = getattr(application.state, "db_engine", None)
+        if db_engine is not None:
+            await db_engine.dispose()
+            application.state.db_engine = None
+            application.state.session_factory = None
 
 
 class HealthResponse(BaseModel):
@@ -103,7 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     configure_access_log_filter()
     active_settings = settings or get_settings()
-    application = GatewayApp(title=active_settings.app_name)
+    application = GatewayApp(title=active_settings.app_name, lifespan=_app_lifespan)
     application.state.settings = active_settings
 
     @application.get("/health", response_model=HealthResponse)

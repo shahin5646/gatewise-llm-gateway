@@ -5,17 +5,22 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.admin import require_admin
 from app.auth.keys import generate_api_key
-from app.budget import release_abandoned_reservations
+from app.budget import (
+    release_abandoned_reservations,
+    validate_abandoned_max_age_minutes,
+)
+from app.config import Settings
 from app.db.models import ApiKey, App, Team
 from app.db.session import get_db_session
 from app.errors import GatewayError
+from app.providers.adapter import validate_allowed_models, validate_allowed_providers
 
 admin_router = APIRouter(
     prefix="/admin",
@@ -26,12 +31,16 @@ admin_router = APIRouter(
 class CreateTeamRequest(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     budget_limit_bdt: Decimal = Field(gt=Decimal("0"))
+    allowed_providers: list[str]
+    allowed_models: list[str]
 
 
 class TeamResponse(BaseModel):
     id: uuid.UUID
     name: str
     budget_limit_bdt: Decimal
+    allowed_providers: list[str]
+    allowed_models: list[str]
     created_at: datetime
 
 
@@ -76,7 +85,14 @@ async def create_team(
     session: DbSession,
 ) -> TeamResponse:
     """Create a new team."""
-    team = Team(name=payload.name, budget_limit_bdt=payload.budget_limit_bdt)
+    allowed_providers = validate_allowed_providers(payload.allowed_providers)
+    allowed_models = validate_allowed_models(payload.allowed_models)
+    team = Team(
+        name=payload.name,
+        budget_limit_bdt=payload.budget_limit_bdt,
+        allowed_providers=allowed_providers,
+        allowed_models=allowed_models,
+    )
     session.add(team)
     try:
         await session.commit()
@@ -88,6 +104,8 @@ async def create_team(
         id=team.id,
         name=team.name,
         budget_limit_bdt=team.budget_limit_bdt,
+        allowed_providers=team.allowed_providers,
+        allowed_models=team.allowed_models,
         created_at=team.created_at,
     )
 
@@ -151,21 +169,26 @@ async def revoke_api_key(
     if api_key is None:
         raise GatewayError(status_code=404, code="not_found")
 
-    if api_key.revoked_at is None:
-        api_key.revoked_at = datetime.now(UTC)
+    revoked_at = api_key.revoked_at
+    if revoked_at is None:
+        revoked_at = datetime.now(UTC)
+        api_key.revoked_at = revoked_at
         await session.commit()
         await session.refresh(api_key)
-    return ApiKeyRevokedResponse(id=api_key.id, revoked_at=api_key.revoked_at)
+    return ApiKeyRevokedResponse(id=api_key.id, revoked_at=revoked_at)
 
 
 @admin_router.post(
     "/budgets/release-abandoned", response_model=ReleaseAbandonedResponse
 )
 async def release_abandoned(
+    request: Request,
     session: DbSession,
-    max_age_minutes: Annotated[int, Query(ge=1)] = 10,
+    max_age_minutes: int = 10,
 ) -> ReleaseAbandonedResponse:
     """Release stale in-flight budget reservations older than max_age_minutes."""
-    cutoff = datetime.now(UTC) - timedelta(minutes=max_age_minutes)
+    settings: Settings = request.app.state.settings
+    valid_minutes = validate_abandoned_max_age_minutes(max_age_minutes, settings)
+    cutoff = datetime.now(UTC) - timedelta(minutes=valid_minutes)
     released = await release_abandoned_reservations(session, cutoff)
     return ReleaseAbandonedResponse(released=released)

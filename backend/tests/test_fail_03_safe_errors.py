@@ -2,10 +2,12 @@
 
 import logging
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app import pipeline
 from app.config import Settings
 from app.main import create_app
 
@@ -21,8 +23,10 @@ def _assert_safe_error_shape(response_json: object, header_id: str | None) -> st
 
 
 def test_fail_03_chat_malformed_json_and_validation_errors_echo_nothing(
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    monkeypatch.setattr(pipeline, "record_request_log", AsyncMock(return_value=None))
     admin_secret = "admin-secret-marker-xyz"
     provider_secret = "sk-provider-secret-marker-xyz"
     client = TestClient(

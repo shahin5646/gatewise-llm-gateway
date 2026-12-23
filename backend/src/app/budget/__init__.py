@@ -9,6 +9,8 @@ from app.budget.service import (
     release_abandoned_reservations,
     reserve_budget,
     settle_reservation,
+    sweep_abandoned_reservations,
+    validate_abandoned_max_age_minutes,
 )
 
 __all__ = [
@@ -20,4 +22,6 @@ __all__ = [
     "release_abandoned_reservations",
     "reserve_budget",
     "settle_reservation",
+    "sweep_abandoned_reservations",
+    "validate_abandoned_max_age_minutes",
 ]

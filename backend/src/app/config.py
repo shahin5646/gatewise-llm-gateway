@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     max_request_bytes: int = 65536
     max_output_tokens: int = 1024
     rate_limit_per_minute: int = 60
+    # RTE-04: configurable timeout and retry cap.
+    provider_timeout_seconds: float = 30.0
+    max_retries: int = 1
+    # LOG-07: retain logs for at least 31 days (default 90).
+    log_retention_days: int = 90
     # LOG-05: USD_TO_BDT_RATE comes from environment with no default.
     usd_to_bdt_rate: Decimal | None = None
 
@@ -31,6 +36,8 @@ class Settings(BaseSettings):
         "max_request_bytes",
         "max_output_tokens",
         "rate_limit_per_minute",
+        "max_retries",
+        "log_retention_days",
         mode="before",
     )
     @classmethod
@@ -40,8 +47,24 @@ class Settings(BaseSettings):
                 "max_request_bytes": 65536,
                 "max_output_tokens": 1024,
                 "rate_limit_per_minute": 60,
+                "max_retries": 1,
+                "log_retention_days": 90,
             }
             return defaults[str(info.field_name)]
+        return value
+
+    @field_validator("log_retention_days")
+    @classmethod
+    def _validate_log_retention_days(cls, value: int) -> int:
+        if value < 31:
+            raise ValueError("LOG_RETENTION_DAYS must be at least 31")
+        return value
+
+    @field_validator("provider_timeout_seconds", mode="before")
+    @classmethod
+    def _default_empty_timeout(cls, value: object) -> object:
+        if value == "" or value is None:
+            return 30.0
         return value
 
     @field_validator("redis_url", mode="before")

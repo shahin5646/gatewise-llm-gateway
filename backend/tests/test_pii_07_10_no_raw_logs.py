@@ -14,6 +14,7 @@ from app.auth.keys import AuthenticatedApp
 from app.config import Settings
 from app.db.models import ApiKey, App, Team
 from app.main import create_app
+from app.providers import adapter as provider_adapter
 from app.providers.mock import MockProviderResult
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -24,7 +25,13 @@ def test_pii_07_no_raw_pii_keys_or_traces_in_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     dummy_auth = AuthenticatedApp(
-        team=Team(id=uuid.uuid4(), name="t", budget_limit_bdt=Decimal("1000")),
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("1000"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
         app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
         api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
     )
@@ -41,6 +48,7 @@ def test_pii_07_no_raw_pii_keys_or_traces_in_logs(
     )
     monkeypatch.setattr(pipeline, "reserve_budget", AsyncMock(return_value=AsyncMock()))
     monkeypatch.setattr(pipeline, "settle_reservation", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "record_request_log", AsyncMock(return_value=None))
 
     client = TestClient(
         create_app(Settings(usd_to_bdt_rate=Decimal("100"))),
@@ -63,7 +71,7 @@ def test_pii_07_no_raw_pii_keys_or_traces_in_logs(
 
         # 2. Provider crash carrying raw PII in exception message
         monkeypatch.setattr(
-            pipeline,
+            provider_adapter,
             "call_mock_provider",
             AsyncMock(side_effect=RuntimeError(f"crash-{raw_phone}-{raw_email}")),
         )
@@ -76,7 +84,7 @@ def test_pii_07_no_raw_pii_keys_or_traces_in_logs(
 
         # 3. Broken placeholder reply
         monkeypatch.setattr(
-            pipeline,
+            provider_adapter,
             "call_mock_provider",
             AsyncMock(
                 return_value=MockProviderResult(

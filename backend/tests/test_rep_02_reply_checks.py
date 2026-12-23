@@ -2,7 +2,7 @@
 
 import uuid
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -13,6 +13,7 @@ from app.db.models import ApiKey, App, Team
 from app.errors import GatewayError
 from app.masking import mask_messages, restore_placeholders
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
+from app.providers import adapter as provider_adapter
 from app.providers.mock import MockProviderResult
 from app.replies import check_and_mask_reply
 
@@ -68,7 +69,13 @@ async def test_rep_02_pipeline_rejects_broken_placeholder_with_502(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dummy_auth = AuthenticatedApp(
-        team=Team(id=uuid.uuid4(), name="t", budget_limit_bdt=Decimal("1000")),
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("1000"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
         app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
         api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
     )
@@ -86,7 +93,7 @@ async def test_rep_02_pipeline_rejects_broken_placeholder_with_502(
     monkeypatch.setattr(pipeline, "reserve_budget", AsyncMock(return_value=AsyncMock()))
     monkeypatch.setattr(pipeline, "settle_reservation", AsyncMock(return_value=None))
     monkeypatch.setattr(
-        pipeline,
+        provider_adapter,
         "call_mock_provider",
         AsyncMock(
             return_value=MockProviderResult(
@@ -108,7 +115,7 @@ async def test_rep_02_pipeline_rejects_broken_placeholder_with_502(
             request_id=str(uuid.uuid4()),
             body_bytes=32,
             settings=Settings(usd_to_bdt_rate=Decimal("100")),
-            session=AsyncMock(),
+            session=AsyncMock(add=MagicMock()),
         )
     assert exc_info.value.status_code == 502
     assert exc_info.value.code == "bad_reply"

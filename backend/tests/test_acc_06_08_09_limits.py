@@ -118,7 +118,12 @@ def test_acc_06_08_09_rate_size_output_and_request_id_flow(
 
     team_id = client.post(
         "/admin/teams",
-        json={"name": team_name, "budget_limit_bdt": "1000"},
+        json={
+            "name": team_name,
+            "budget_limit_bdt": "1000",
+            "allowed_providers": ["mock"],
+            "allowed_models": ["mock-model"],
+        },
         headers=admin_headers,
     ).json()["id"]
     app_id = client.post(

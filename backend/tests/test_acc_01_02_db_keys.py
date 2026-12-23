@@ -134,8 +134,18 @@ def test_acc_01_02_app_uniqueness_and_key_revocation(
     try:
         with caplog.at_level(logging.INFO):
             with Session(engine) as session:
-                team_a = Team(name="support-test", budget_limit_bdt=Decimal("1000"))
-                team_b = Team(name="ops-test", budget_limit_bdt=Decimal("1000"))
+                team_a = Team(
+                    name="support-test",
+                    budget_limit_bdt=Decimal("1000"),
+                    allowed_providers=["mock"],
+                    allowed_models=["mock-model"],
+                )
+                team_b = Team(
+                    name="ops-test",
+                    budget_limit_bdt=Decimal("1000"),
+                    allowed_providers=["mock"],
+                    allowed_models=["mock-model"],
+                )
                 session.add_all([team_a, team_b])
                 session.flush()
 
