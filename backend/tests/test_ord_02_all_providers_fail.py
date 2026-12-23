@@ -12,10 +12,12 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
 
-from app.budget import reserve_budget, sweep_abandoned_reservations
+from app.budget import reserve_budget, settle_reservation, sweep_abandoned_reservations
 from app.config import Settings, derive_test_database_url, normalize_database_url
 from app.db.models import BudgetPeriod, BudgetReservation, Team
 from app.errors import GatewayError
+from app.limits import acquire_request_id, get_redis_client
+from app.limits.checks import RUNNING_TTL_SECONDS
 from app.main import create_app
 from app.providers import adapter as provider_adapter
 
@@ -213,6 +215,85 @@ async def test_t24_automatic_sweeper_and_lifespan_release_abandoned() -> None:
         # Verify FastAPI lifespan starts and stops the background sweeper cleanly.
         with TestClient(create_app(settings)) as client:
             assert client.get("/health").status_code == 200
+    finally:
+        async with session_factory() as session:
+            team_obj = await session.get(Team, team_id)
+            if team_obj is not None:
+                await session.delete(team_obj)
+                await session.commit()
+        await async_engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_t24_sweeper_120s_slow_request_after_sweep_and_running_id_ttl() -> None:
+    test_url = _ensure_test_db()
+    settings = Settings(database_url=test_url, admin_token="test-admin-secret")
+    async_engine = create_async_engine(normalize_database_url(test_url))
+    session_factory = async_sessionmaker(async_engine, expire_on_commit=False)
+
+    team_id = uuid.uuid4()
+    now_utc = datetime.now(UTC)
+    try:
+        async with session_factory() as session:
+            team = Team(
+                id=team_id,
+                name=f"slow-sweep-{uuid.uuid4().hex[:8]}",
+                budget_limit_bdt=Decimal("20.000000"),
+                allowed_providers=["mock"],
+                allowed_models=["mock-model"],
+            )
+            session.add(team)
+            await session.commit()
+
+            # 119s old: must NOT be swept; 121s old: MUST be swept.
+            res_recent = await reserve_budget(
+                session, team, str(uuid.uuid4()), Decimal("1.000000"), at_utc=now_utc
+            )
+            res_recent.created_at = now_utc - timedelta(seconds=119)
+
+            res_slow = await reserve_budget(
+                session, team, str(uuid.uuid4()), Decimal("2.000000"), at_utc=now_utc
+            )
+            res_slow.created_at = now_utc - timedelta(seconds=121)
+            await session.commit()
+
+        released = await sweep_abandoned_reservations(
+            session_factory, settings, now_utc=now_utc
+        )
+        assert released >= 1
+
+        async with session_factory() as session:
+            recent_row = await session.get(BudgetReservation, res_recent.id)
+            slow_row = await session.get(BudgetReservation, res_slow.id)
+            assert recent_row is not None and recent_row.status == "reserved"
+            assert slow_row is not None and slow_row.status == "released"
+
+            # Slow request finishes after its reservation was swept, and even a
+            # duplicate settle call must record cost once and keep reserved_bdt >= 0.
+            billed = Decimal("0.350000")
+            await settle_reservation(session, res_slow, billed)
+            await settle_reservation(session, res_slow, billed)
+            await settle_reservation(session, res_recent, Decimal("0.100000"))
+
+            period = await session.scalar(
+                select(BudgetPeriod).where(BudgetPeriod.team_id == team_id)
+            )
+            assert period is not None
+            assert period.reserved_bdt == Decimal("0.000000")
+            assert period.spent_bdt == Decimal("0.450000")
+
+        # Verify a crashed "running" request ID has a bounded Redis TTL (300s).
+        redis_client = get_redis_client(settings.redis_url)
+        try:
+            key_id = uuid.uuid4()
+            crashed_req_id = str(uuid.uuid4())
+            await acquire_request_id(redis_client, key_id, crashed_req_id)
+            ttl = await redis_client.ttl(f"req:{key_id}:{crashed_req_id}")
+            assert 0 < ttl <= RUNNING_TTL_SECONDS == 300
+            await redis_client.delete(f"req:{key_id}:{crashed_req_id}")
+        finally:
+            await redis_client.aclose()
     finally:
         async with session_factory() as session:
             team_obj = await session.get(Team, team_id)

@@ -61,7 +61,7 @@ Run over every text field, including system prompts and history (PII-01).
 
 - `8801XXXXXXXXX` is 13 digits, the same length as one NID form. Match mobile numbers first.
 - A 10-digit amount or transaction ID looks like an NID. Use nearby words (`NID`, `জাতীয় পরিচয়পত্র`, `TK`, `৳`, `TrxID`) and test both directions (PII-02, PII-03). The policy for a bare 10-digit number with no context is TBD.
-- Names, addresses, account numbers, and TINs are not masked (PII-10).
+- Names, addresses, account numbers, TINs, and bare 10-digit NIDs without context are not masked (PII-10).
 
 ## 5. Budget
 

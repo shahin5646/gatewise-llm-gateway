@@ -1,5 +1,6 @@
 """Request pipeline in one function (ORD-01)."""
 
+import logging
 import time
 import uuid
 from decimal import Decimal
@@ -32,6 +33,8 @@ from app.providers.adapter import AttemptRecord, call_provider, resolve_provider
 from app.providers.mock import MockProviderResult
 from app.replies import validate_reply
 from app.request_log import record_request_log
+
+logger = logging.getLogger(__name__)
 
 
 class ChatMessage(BaseModel):
@@ -244,24 +247,36 @@ async def run_chat_pipeline(
     finally:
         # 14. Request, attempt, and rejection log without text (LOG-01..LOG-05).
         latency_ms = max(0, int((time.monotonic() - started_at) * 1000))
-        await record_request_log(
-            session,
-            request_id=request_id,
-            team_id=team_id,
-            app_id=app_id,
-            model=used_model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            latency_ms=latency_ms,
-            cost_bdt=cost_bdt,
-            input_usd_per_1m=MOCK_INPUT_USD_PER_1M if rate_used is not None else None,
-            output_usd_per_1m=MOCK_OUTPUT_USD_PER_1M if rate_used is not None else None,
-            usd_to_bdt_rate=rate_used,
-            cache_status="miss",
-            status_code=status_code,
-            reject_reason=reject_reason,
-            attempts=attempts,
-        )
+        try:
+            await record_request_log(
+                session,
+                request_id=request_id,
+                team_id=team_id,
+                app_id=app_id,
+                model=used_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                latency_ms=latency_ms,
+                cost_bdt=cost_bdt,
+                input_usd_per_1m=MOCK_INPUT_USD_PER_1M
+                if rate_used is not None
+                else None,
+                output_usd_per_1m=MOCK_OUTPUT_USD_PER_1M
+                if rate_used is not None
+                else None,
+                usd_to_bdt_rate=rate_used,
+                cache_status="miss",
+                status_code=status_code,
+                reject_reason=reject_reason,
+                attempts=attempts,
+            )
+        except Exception as exc:
+            # PII-07: log request_id and exc_type only; keep settled 200 reply.
+            logger.error(
+                "request_log_failed request_id=%s exc_type=%s",
+                request_id,
+                type(exc).__name__,
+            )
 
     total_tokens = result.prompt_tokens + result.completion_tokens
     return ChatCompletionResponse(

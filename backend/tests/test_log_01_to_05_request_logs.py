@@ -1,18 +1,22 @@
 """Tests for T25: request, attempt, and rejection logs with BDT cost, no text."""
 
+import logging
 import uuid
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
+from app import pipeline
+from app.auth.keys import AuthenticatedApp
 from app.config import Settings, derive_test_database_url, normalize_database_url
-from app.db.models import ProviderAttempt, RequestLog, Team
+from app.db.models import ApiKey, App, ProviderAttempt, RequestLog, Team
 from app.errors import GatewayError
 from app.main import create_app
+from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
 from app.providers import adapter as provider_adapter
 from app.providers.adapter import AttemptRecord, ProviderSpec, call_provider
 from app.providers.mock import MockProviderResult
@@ -269,3 +273,58 @@ async def test_log_01_to_05_every_request_has_row_with_bdt_cost_and_rates(
                 session.commit()
     finally:
         engine.dispose()
+
+
+@pytest.mark.anyio
+async def test_log_write_failure_logs_error_and_returns_200(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    dummy_auth = AuthenticatedApp(
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("100"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
+        app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(pipeline, "reserve_budget", AsyncMock(return_value=AsyncMock()))
+    monkeypatch.setattr(pipeline, "settle_reservation", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline,
+        "record_request_log",
+        AsyncMock(side_effect=RuntimeError("sensitive-db-msg")),
+    )
+
+    req_id = str(uuid.uuid4())
+    with caplog.at_level(logging.ERROR):
+        resp = await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                messages=[ChatMessage(role="user", content="Hi")],
+            ),
+            request_id=req_id,
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=Decimal("100")),
+            session=AsyncMock(add=MagicMock()),
+        )
+
+    assert resp.choices[0].message.content == "mock-reply: ok"
+    assert req_id in caplog.text
+    assert "RuntimeError" in caplog.text
+    assert "sensitive-db-msg" not in caplog.text

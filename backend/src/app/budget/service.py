@@ -17,6 +17,7 @@ from app.errors import GatewayError
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
 MONEY_QUANT = Decimal("0.000001")
 ONE_MILLION = Decimal("1000000")
+ABANDONED_SWEEP_MAX_AGE_SECONDS = 120
 
 # Invented mock-model test prices (USD per 1M tokens) per docs/architecture.md.
 MOCK_INPUT_USD_PER_1M = Decimal("1.00")
@@ -105,21 +106,47 @@ async def settle_reservation(
     billed_bdt: Decimal,
 ) -> None:
     """Release reserved amount and record actual billed BDT cost (ACC-07)."""
-    settle_stmt = (
-        update(BudgetPeriod)
-        .where(BudgetPeriod.id == reservation.period_id)
-        .values(
-            reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt,
-            spent_bdt=BudgetPeriod.spent_bdt + billed_bdt,
-        )
-    )
-    await session.execute(settle_stmt)
-    await session.execute(
+    claim_reserved = (
         update(BudgetReservation)
-        .where(BudgetReservation.id == reservation.id)
+        .where(
+            BudgetReservation.id == reservation.id,
+            BudgetReservation.status == "reserved",
+        )
         .values(status="settled")
+        .returning(BudgetReservation.id)
     )
-    await session.commit()
+    claimed_reserved = (await session.execute(claim_reserved)).scalar_one_or_none()
+    if claimed_reserved is not None:
+        await session.execute(
+            update(BudgetPeriod)
+            .where(BudgetPeriod.id == reservation.period_id)
+            .values(
+                reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt,
+                spent_bdt=BudgetPeriod.spent_bdt + billed_bdt,
+            )
+        )
+        await session.commit()
+        return
+
+    # If the sweeper already released reserved_bdt, record spent_bdt once without
+    # subtracting reserved_bdt again.
+    claim_released = (
+        update(BudgetReservation)
+        .where(
+            BudgetReservation.id == reservation.id,
+            BudgetReservation.status == "released",
+        )
+        .values(status="settled")
+        .returning(BudgetReservation.id)
+    )
+    claimed_released = (await session.execute(claim_released)).scalar_one_or_none()
+    if claimed_released is not None:
+        await session.execute(
+            update(BudgetPeriod)
+            .where(BudgetPeriod.id == reservation.period_id)
+            .values(spent_bdt=BudgetPeriod.spent_bdt + billed_bdt)
+        )
+        await session.commit()
 
 
 async def release_abandoned_reservations(
@@ -132,20 +159,29 @@ async def release_abandoned_reservations(
         BudgetReservation.created_at < older_than,
     )
     stale_rows = list((await session.scalars(stale_stmt)).all())
+    released_count = 0
     for reservation in stale_rows:
-        await session.execute(
-            update(BudgetPeriod)
-            .where(BudgetPeriod.id == reservation.period_id)
-            .values(reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt)
-        )
-        await session.execute(
+        claim_stmt = (
             update(BudgetReservation)
-            .where(BudgetReservation.id == reservation.id)
+            .where(
+                BudgetReservation.id == reservation.id,
+                BudgetReservation.status == "reserved",
+            )
             .values(status="released")
+            .returning(BudgetReservation.id)
         )
-    if stale_rows:
+        if (await session.execute(claim_stmt)).scalar_one_or_none() is not None:
+            await session.execute(
+                update(BudgetPeriod)
+                .where(BudgetPeriod.id == reservation.period_id)
+                .values(
+                    reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt
+                )
+            )
+            released_count += 1
+    if released_count:
         await session.commit()
-    return len(stale_rows)
+    return released_count
 
 
 def total_provider_timeout_seconds(settings: Settings) -> float:
@@ -173,7 +209,10 @@ async def sweep_abandoned_reservations(
     now_utc: datetime | None = None,
 ) -> int:
     """Run one automatic abandoned-reservation release pass (ACC-07)."""
-    min_minutes = max(10, math.ceil(total_provider_timeout_seconds(settings) / 60))
-    cutoff = (now_utc or datetime.now(UTC)) - timedelta(minutes=min_minutes)
+    max_age_seconds = max(
+        ABANDONED_SWEEP_MAX_AGE_SECONDS,
+        math.ceil(total_provider_timeout_seconds(settings)),
+    )
+    cutoff = (now_utc or datetime.now(UTC)) - timedelta(seconds=max_age_seconds)
     async with session_factory() as session:
         return await release_abandoned_reservations(session, cutoff)
