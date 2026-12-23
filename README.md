@@ -1,81 +1,178 @@
 # Gatewise
 
-Gatewise is an LLM gateway designed for **Kolpona Pay**, a fictional Bangladeshi fintech created for this project. All company details, customer scenarios, and test data in this repository are made up.
+Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fintech created for this project. All company details, customer scenarios, and test data in this repository are made up.
 
-> **Status: In development.** The gateway service itself is not built yet. Currently, this repository contains the specification, architecture, project rules, synthetic data generator, draft evaluation dataset builder, and initial Python environment configuration. All gateway features below are **planned**.
+> **Test scope:** All end-to-end tests and load benchmarks in this repository were measured against the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs, not live external LLM APIs. No cost savings or answer quality claims are made from mock runs.
 
-## Problem
+## Implemented Features & Verification
 
-Internal teams integrating LLMs independently create four issues:
+| Feature | Implementation | Proving Test / Command |
+| --- | --- | --- |
+| Access, limits & request-ID dedup | Per-app hashed revocable keys; Redis sliding-window rate limits, size/token caps, request-ID dedup | `test_acc_01_02_db_keys.py`, `test_acc_03_11_admin.py`, `test_acc_06_08_09_limits.py`, `loadtests/test_redis_restart.py` |
+| BDT budgets & atomic reserve/settle | Monthly `Asia/Dhaka` `budget_periods`, pre-call reserve, post-call settle, abandoned-reservation release | `test_acc_07_fail_04_log_06_budget.py`, `test_test_03_isolation_and_concurrency.py`, `loadtests/test_budget_race_4w.py` |
+| PII masking & secret rejection | Regex/context masking for mobile numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py` (template data from `data/generate.py`) |
+| Pattern-based prompt-injection check | Regex/keyword classifier (`clear_attack` blocked `400`, `uncertain` flagged and logged) | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py` (`2/9` attacks missed, `0/6` benign false-blocked) |
+| Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Gatewise-Cache: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
+| Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; HTTP adapters for OpenAI/Anthropic/Gemini/local URLs | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (mock provider and `httpx.MockTransport` only) |
+| Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
+| GPG-encrypted PostgreSQL backups | `scripts/backup_pg.sh` & `scripts/restore_pg.sh` | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
 
-1. **No cost visibility or budgets:** Each team uses separate provider accounts, spending is untracked, and invoices arrive in USD rather than BDT.
-2. **Personal data leaks:** Staff paste mobile numbers, National IDs (NIDs), and emails into prompts in English, Bangla, and Banglish, sending them to external providers.
-3. **Single-provider fragility:** Features break whenever a single upstream provider fails or times out.
-4. **Repeated spend:** Identical or near-identical questions are sent to models repeatedly without safe reuse.
+## Request Flow
 
-## Planned Features
-
-Gatewise is planned in three stages (see [docs/rules.md](docs/rules.md) and [docs/architecture.md](docs/architecture.md)):
-
-- **Access, limits, and BDT budgets (Stage 1):** Per-app hashed, revocable API keys tied to teams; rate, request-size, and max-output-token limits; duplicate-request protection; and atomic pre-request budget reservations settled in BDT on a Dhaka-time schedule.
-- **PII masking and secret rejection (Stage 1):** Mask mobile numbers, NIDs (10, 13, and 17 digits), and emails across prompts, system messages, and history in English, Bangla, and Banglish (including Bangla digits) using per-request random-tag placeholders, restored only on valid replies. Requests containing card numbers, labelled PINs/OTPs/passwords, images, files, or tool calls are rejected. *(Known scope limit: names, addresses, account numbers, and bare 10-digit NIDs without context are not masked yet.)*
-- **Fail-closed safety and logging (Stage 1):** Non-streaming replies validated before returning; safe error responses without echoing keys or prompts; request and provider-attempt metadata logged without prompt or reply text.
-- **Prompt-injection checks (Stage 2):** Pattern-based checks on user input and document text in English, Bangla, and Banglish to block clear attacks and flag uncertain ones.
-- **Opt-in semantic cache (Stage 2):** Team- and app-isolated Qdrant cache that skips requests with masked values, requires exact matches on context/numbers/dates/negations, and fails open to the provider if the cache is unavailable.
-- **Routing and failover (Stage 2):** Explicit model names or `auto` routing between cheap and strong models (defaulting to strong when unsure), with automatic failover across each team's approved providers.
-- **Operations and observability (Stage 3):** Circuit breakers, multi-instance deployment with shared state, manual cache clearing, role-based Grafana dashboards, alerts, audit logs, and k6 load testing.
-
-## Planned Request Flow
-
-Every request is designed to follow one strict order so unsafe or over-budget requests never reach an upstream provider:
-
-```text
-Request
-  -> 1. App key check
-  -> 2. Request ID check
-  -> 3. Rate, size, and format limits
-  -> 4. Secret rejection and PII masking
-  -> 5. Atomic budget reservation
-  -> 6. Prompt-injection check (Stage 2)
-  -> 7. Semantic cache lookup, if opted in and unmasked (Stage 2)
-        |-- Cache hit  -> Cost settlement -> Log -> Response
-        '-- Cache miss -> 8. Model routing (Stage 2)
-                       -> 9. Provider call (with approved failover)
-                       -> 10. Reply checks (and mask any new PII)
-                       -> 11. Cache save, if allowed (Stage 2)
-                       -> 12. Placeholder restore
-                       -> 13. Cost settlement -> Log -> Response
-
-Any failure at steps 1-5, 6, 9, or 10 rejects the request with a documented error code.
-Exits after step 5 still settle billed cost and write a log entry.
+```mermaid
+flowchart TD
+    Req["POST /v1/chat/completions"] --> Auth["1. App key check"]
+    Auth --> ReqId["2. Request-ID dedup (Redis)"]
+    ReqId --> Limits["3. Rate, size & output limits"]
+    Limits --> Mask["4. Secret rejection & PII masking"]
+    Mask --> Reserve["5. Atomic BDT budget reserve (COMMIT)"]
+    Reserve --> Inj["6. Pattern-based injection check"]
+    Inj --> Cache{"7. Qdrant hash-vector cache hit? (opt-in, unmasked)"}
+    Cache -- Hit --> SettleLog["13. Log insert + budget settle (1 COMMIT)"]
+    Cache -- Miss --> Route["8. Model routing (auto or explicit)"]
+    Route --> Provider["9. Provider call + circuit breaker + failover"]
+    Provider --> Reply["10. Reply checks & leak scan"]
+    Reply --> CacheSave["11. Cache save (if allowed)"]
+    CacheSave --> Restore["12. Placeholder restore"]
+    Restore --> SettleLog
+    SettleLog --> Resp["200 Response"]
 ```
 
-## Repository Structure
+- Failures at steps 1–5, 6, 9, or 10 fail closed with a safe error response (never echoing keys or prompts).
+- Any exit after step 5 settles the reservation (actual usage if known, full reserved amount if the provider was called and usage is unknown, or `0` before the provider call).
 
-- [docs/client-brief.md](docs/client-brief.md) — fictional company context and problem statement
-- [docs/rules.md](docs/rules.md) — project rules and safety invariants
-- [docs/architecture.md](docs/architecture.md) — API contract, masking design, budget flow, and schema plan
-- [docs/guides/backend-setup.md](docs/guides/backend-setup.md) — future backend setup and daily commands once the app is scaffolded
-- [backend/](backend/) — Python project configuration (`backend/pyproject.toml`, `backend/uv.lock`, `backend/.python-version`), environment template (`backend/.env.example`), and `backend/evals/golden_v0_build.py`
-- [data/](data/) — synthetic request generator (`data/generate.py`, `data/README.md`)
-- [dashboard/](dashboard/) — Grafana provisioning directory and `dashboard/.env.example` (planned for Stage 3)
-- [docker-compose.yml](docker-compose.yml) — container definitions for PostgreSQL, Redis, Qdrant, and Grafana
+## Measured Load-Test Results (`mock provider`)
 
-## Running What Works Today
+Measured with `grafana/k6` (`60s` per run, `RATE_LIMIT_PER_MINUTE=100000`, `budget_limit_bdt=100000.000000`, `USD_TO_BDT_RATE=124.96`, `gateway_test` DB, target `p95 <= 100 ms`). Medians of 3 runs at `10` VUs (`0.00%` errors in every run):
 
-Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/). All commands below run from `backend/` using the `uv`-managed environment:
+| Scenario | Provider | Workers | VUs (Users) | Teams | Req/sec | `p50` | `p95` | `p99` | `p95 <= 100 ms` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Single team | `mock` | `1` | `10` | `1` | `139.67/s` | `63.55 ms` | `136.01 ms` | `180.94 ms` | FAIL |
+| Multi-team | `mock` | `1` | `10` | `5` | `164.71/s` | `59.39 ms` | `73.62 ms` | `103.57 ms` | PASS |
+| Single team | `mock` | `4` | `10` | `1` | `157.00/s` | `56.86 ms` | `120.56 ms` | `160.00 ms` | FAIL |
+| Multi-team | `mock` | `4` | `10` | `5` | `345.88/s` | `28.12 ms` | `36.35 ms` | `42.85 ms` | PASS |
+
+Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md).
+
+## Known Limits
+
+1. **Never run against real external LLM providers:** Real provider adapters (OpenAI, Anthropic, Gemini, local HTTP endpoints), routing, failover, and circuit breakers were only tested against the `mock`/`mock-backup` provider and `httpx.MockTransport` stubs. No live API calls or neural embedding models were run.
+2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`), wrong cache hits were `0` at threshold `0.95`.
+3. **Pattern-based injection checks miss attacks:** The injection checker is rule/regex-based and will miss paraphrased or obfuscated attacks. In `test_inj_02_report_missed_attacks_and_false_blocks`, `2` of `9` attack cases were missed (paraphrased instruction-extraction and Base64-encoded instructions) and `0` of `6` benign cases were wrongly blocked.
+4. **Template-based PII evaluation:** Masking accuracy and multilingual checks are measured against synthetic template data generated by [data/generate.py](data/generate.py). Names, addresses, account numbers, and bare 10-digit NIDs without context are not masked.
+5. **Single-team concurrency misses `100 ms` `p95`:** Under `10` VUs on **1 team**, requests serialize twice on that team's `budget_periods` row (`136.01 ms` on `1` worker, `120.56 ms` on `4` workers). Multi-team workloads (`5` teams) pass (`73.62 ms` on `1` worker, `36.35 ms` on `4` workers).
+6. **Lost log row on log-insert failure:** `request_logs` and `settle_reservation` share one final commit; if the `request_logs` insert fails, `request_log_failed` (`request_id` and `exc_type` only) is logged, the failed log insert is rolled back, and `settle_reservation` still commits so money is never lost and `200` still returns—leaving that request without a `request_logs` row.
+
+## Setup & Running
+
+Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Docker.
+
+### 1. Configure `.env` files (placeholders only)
+
+Copy `.env.example` to `.env` in the repository root and set service passwords:
+
+```dotenv
+POSTGRES_PASSWORD=change-me-postgres-password
+REDIS_PASSWORD=change-me-redis-password
+QDRANT_API_KEY=change-me-qdrant-api-key
+GRAFANA_ADMIN_PASSWORD=change-me-grafana-password
+```
+
+Copy `backend/.env.example` to `backend/.env` and set all required gateway values (`127.0.0.1` avoids Windows IPv6 localhost delays):
+
+```dotenv
+DATABASE_URL=postgresql+psycopg://gateway:change-me-postgres-password@127.0.0.1:5432/gateway
+REDIS_URL=redis://:change-me-redis-password@127.0.0.1:6379/0
+QDRANT_URL=http://127.0.0.1:6333
+QDRANT_API_KEY=change-me-qdrant-api-key
+ADMIN_TOKEN=change-me-to-a-long-random-value
+OPENAI_API_KEY=
+ANTHROPIC_API_KEY=
+GEMINI_API_KEY=
+LOCAL_MODEL_URL=
+CHEAP_MODEL=
+STRONG_MODEL=
+EMBEDDING_MODEL=                  # unused; cache uses embed_text_local hash vectors
+USD_TO_BDT_RATE=124.96
+MAX_REQUEST_BYTES=65536
+MAX_OUTPUT_TOKENS=1024
+RATE_LIMIT_PER_MINUTE=60
+PROVIDER_TIMEOUT_SECONDS=30
+MAX_RETRIES=1
+CACHE_SIMILARITY_THRESHOLD=0.95
+CACHE_TTL_SECONDS=86400
+LOG_RETENTION_DAYS=90
+BACKUP_RETENTION_DAYS=14
+TIMEZONE=Asia/Dhaka
+```
+
+### 2. Start services, migrate, and run checks
 
 ```bash
+# 1. Start PostgreSQL, Redis, and Qdrant
+docker compose --profile stage2 up -d postgres redis qdrant
+
+# 2. Install dependencies and run migrations (from backend/)
 cd backend
 uv sync
-uv run python --version
+uv run alembic upgrade head
+
+# 3. Run full test suite, ruff lint/format check, and pyright
+uv run python scripts/check.py
+
+# 4. Generate synthetic data and validate rule IDs in golden eval builder
 uv run python ../data/generate.py
 uv run python evals/golden_v0_build.py
 ```
 
-- `uv sync` creates the virtual environment using the pinned Python version (`backend/.python-version`).
-- `data/generate.py` generates synthetic Bangla, English, and Banglish requests with labelled fake PII and look-alikes.
-- `backend/evals/golden_v0_build.py` validates rule IDs against `docs/rules.md` and builds the draft evaluation dataset.
+### 3. Quickstart (PowerShell, mock provider + Grafana)
+
+Start the gateway from `backend/` (uses `SelectorEventLoop` on Windows for `psycopg` async):
+
+```powershell
+uv run python scripts/serve.py
+```
+
+In a second PowerShell terminal (replace `change-me-to-a-long-random-value` with your `ADMIN_TOKEN`):
+
+```powershell
+$admin = @{ Authorization = "Bearer change-me-to-a-long-random-value" }
+
+# 1. Create a team with a 500 BDT monthly budget
+$team = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/admin/teams" `
+  -Headers $admin -ContentType "application/json" `
+  -Body '{"name":"demo-team","budget_limit_bdt":"500.000000","allowed_providers":["mock"],"allowed_models":["mock-model"]}'
+
+# 2. Create an app and API key
+$app = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/admin/apps" `
+  -Headers $admin -ContentType "application/json" `
+  -Body (@{ team_id = $team.id; name = "demo-app" } | ConvertTo-Json)
+
+$key = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/admin/keys" `
+  -Headers $admin -ContentType "application/json" `
+  -Body (@{ app_id = $app.id } | ConvertTo-Json)
+
+# 3. Send one request to the mock model
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" `
+  -Headers @{ Authorization = "Bearer $($key.api_key)" } -ContentType "application/json" `
+  -Body '{"model":"mock-model","messages":[{"role":"user","content":"Hello, what is the fee?"}],"max_tokens":64}' | ConvertTo-Json -Depth 5
+
+# 4. Start and open Grafana (username: admin, password: your GRAFANA_ADMIN_PASSWORD)
+docker compose --profile stage3 up -d grafana
+Start-Process "http://127.0.0.1:3000"
+```
+
+To reproduce the `k6` benchmarks, profiling, and live concurrency checks against `gateway_test`, see [loadtests/README.md](loadtests/README.md).
+
+## Repository Structure
+
+- [backend/](backend/) — FastAPI gateway (`src/app/`), Alembic migrations (`migrations/`), `pytest` suite (`tests/`), and `scripts/check.py`
+- [loadtests/](loadtests/) — `k6` script and Python runners for reproducing [docs/load-test-report.md](docs/load-test-report.md)
+- [dashboard/](dashboard/) — Grafana provisioning for PostgreSQL datasource, dashboards, and alerts
+- [data/](data/) — synthetic Bangla/English/Banglish request generator (`data/generate.py`)
+- [docs/](docs/) — [rules.md](docs/rules.md), [architecture.md](docs/architecture.md), and [load-test-report.md](docs/load-test-report.md)
+- [scripts/](scripts/) — GPG-encrypted PostgreSQL backup/restore and verification scripts
+- [docker-compose.yml](docker-compose.yml) — PostgreSQL, Redis, Qdrant, and Grafana services
 
 ## License
 

@@ -242,6 +242,7 @@ async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend() -> None:
         usd_to_bdt_rate=fake_rate,
         max_output_tokens=100,
         rate_limit_per_minute=200,
+        max_retries=0,
     )
     app = create_app(settings)
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
@@ -471,3 +472,99 @@ async def test_acc_07_log_insert_failure_never_loses_money(
                 await check_session.commit()
     finally:
         await async_engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend_with_retry() -> (
+    None
+):
+    test_url = _ensure_test_db()
+    admin_token = "test-admin-secret-value"
+    fake_rate = Decimal("100.00")
+    est_input = estimate_input_tokens([{"role": "user", "content": "hi"}])
+    estimate_per_req = compute_cost_bdt(est_input, 100, fake_rate)
+    budget_limit = estimate_per_req * 5
+
+    # With MAX_RETRIES=1, each request reserves 2x single-attempt cost (<= 2 at once).
+    settings = Settings(
+        database_url=test_url,
+        admin_token=admin_token,
+        usd_to_bdt_rate=fake_rate,
+        max_output_tokens=100,
+        rate_limit_per_minute=200,
+        max_retries=1,
+    )
+    app = create_app(settings)
+    admin_headers = {"Authorization": f"Bearer {admin_token}"}
+    team_name = f"race-retry-{uuid.uuid4().hex[:8]}"
+
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as async_client:
+            team_resp = await async_client.post(
+                "/admin/teams",
+                json={
+                    "name": team_name,
+                    "budget_limit_bdt": str(budget_limit),
+                    "allowed_providers": ["mock"],
+                    "allowed_models": ["mock-model"],
+                },
+                headers=admin_headers,
+            )
+            team_id = team_resp.json()["id"]
+            app_resp = await async_client.post(
+                "/admin/apps",
+                json={"team_id": team_id, "name": "race-retry-app"},
+                headers=admin_headers,
+            )
+            app_id = app_resp.json()["id"]
+            raw_key = (
+                await async_client.post(
+                    "/admin/keys", json={"app_id": app_id}, headers=admin_headers
+                )
+            ).json()["api_key"]
+
+            tasks = [
+                async_client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "model": "auto",
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "max_tokens": 100,
+                    },
+                    headers={"Authorization": f"Bearer {raw_key}"},
+                )
+                for _ in range(50)
+            ]
+            responses = await asyncio.gather(*tasks)
+    finally:
+        db_engine = getattr(app.state, "db_engine", None)
+        if db_engine is not None:
+            await db_engine.dispose()
+
+    statuses = [r.status_code for r in responses]
+    count_200 = statuses.count(200)
+    count_402 = statuses.count(402)
+    assert count_200 >= 2
+    assert count_402 > 0
+    assert count_200 + count_402 == 50
+
+    engine = create_engine(test_url)
+    try:
+        with Session(engine) as session:
+            period = session.scalar(
+                select(BudgetPeriod).where(BudgetPeriod.team_id == uuid.UUID(team_id))
+            )
+            assert period is not None
+            assert period.reserved_bdt == Decimal("0")
+            assert period.spent_bdt <= budget_limit
+
+            team = session.scalar(select(Team).where(Team.id == uuid.UUID(team_id)))
+            if team is not None:
+                session.delete(team)
+                session.commit()
+    finally:
+        engine.dispose()
