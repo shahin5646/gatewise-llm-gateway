@@ -11,10 +11,33 @@ groups:
         condition: C
         data:
           - refId: A
-            datasourceUid: Gatewise PostgreSQL
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: gatewise-postgres
             model:
               rawSql: "SELECT team_name, (spent_bdt + reserved_bdt) * 100.0 / NULLIF(budget_limit_bdt, 0) AS used_pct FROM v_dashboard_spend;"
               format: table
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    params: [80]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+        noDataState: OK
+        execErrState: Error
         for: 0m
         annotations:
           summary: "Team budget reached 80% of monthly limit."
@@ -23,10 +46,33 @@ groups:
         condition: C
         data:
           - refId: A
-            datasourceUid: Gatewise PostgreSQL
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: gatewise-postgres
             model:
-              rawSql: "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status_code >= 500) AS errors FROM request_logs WHERE created_at >= NOW() - INTERVAL '5 minutes';"
+              rawSql: "SELECT CASE WHEN COUNT(*) >= 20 THEN COUNT(*) FILTER (WHERE status_code >= 500) * 100.0 / COUNT(*) ELSE 0 END AS error_pct FROM request_logs WHERE created_at >= NOW() - INTERVAL '5 minutes';"
               format: table
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    params: [5]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+        noDataState: OK
+        execErrState: Error
         for: 0m
         annotations:
           summary: "Gateway server/provider error rate reached 5% over 5 minutes."
@@ -35,10 +81,33 @@ groups:
         condition: C
         data:
           - refId: A
-            datasourceUid: Gatewise PostgreSQL
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: gatewise-postgres
             model:
               rawSql: "SELECT provider, COUNT(*) AS failures FROM provider_attempts WHERE created_at >= NOW() - INTERVAL '5 minutes' AND outcome NOT IN ('success', 'circuit_open_skipped') GROUP BY provider;"
               format: table
+          - refId: C
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: __expr__
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    params: [5]
+                    type: gt
+                  operator:
+                    type: and
+                  query:
+                    params: [C]
+                  reducer:
+                    type: last
+        noDataState: OK
+        execErrState: Error
         for: 0m
         annotations:
           summary: "Provider reached 5 failed attempts in 5 minutes."

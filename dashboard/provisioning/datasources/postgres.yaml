@@ -2,6 +2,7 @@ apiVersion: 1
 
 datasources:
   - name: Gatewise PostgreSQL
+    uid: gatewise-postgres
     type: postgres
     access: proxy
     url: postgres:5432
