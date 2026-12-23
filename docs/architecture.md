@@ -1,0 +1,120 @@
+# Architecture
+
+`rules.md` says what must be true. This file says how. Rule IDs are in brackets.
+
+## 1. Parts
+
+| Part | Job | Stage |
+|---|---|---|
+| Gateway (FastAPI) | Runs every step below | 1 |
+| PostgreSQL | Teams, apps, key hashes, budgets, prices, request log | 1 |
+| Redis | Rate limits, running request IDs | 1 |
+| Mock provider | Fake replies and failures for tests | 1 |
+| Qdrant and a local embedding model | Semantic cache | 2 |
+| Injection checker | Rules first; any model-based check is TBD | 2 |
+| Grafana | Dashboard | 3 |
+
+## 2. API
+
+`POST /v1/chat/completions`, shaped like the OpenAI API (ACC-05). `GET /health` (FAIL-06). Admin endpoints under `/admin` need an admin credential, never an app key (ACC-11).
+
+Extra request headers: `X-Request-ID` (ACC-09) and `X-Cache-Safe: true` (CAC-01, default off).
+
+`model` is `auto` or a named model (RTE-08). `stream: true` is rejected (FAIL-05).
+
+| Status | Code | Meaning |
+|---|---|---|
+| 400 | `unsupported_content` | Image, file, tool call or streaming |
+| 400 | `secret_detected` | Card number, or labelled PIN, OTP or password |
+| 400 | `model_not_allowed` | Named model not on the team's list |
+| 400 | `invalid_request` | Malformed JSON or failed request validation |
+| 401 | `invalid_key` | Missing, unknown or revoked key |
+| 402 | `budget_exceeded` | Team budget cannot cover the reservation |
+| 403 | `injection_blocked` | Clear attack |
+| 404 | `not_found` | Unknown route |
+| 405 | `method_not_allowed` | HTTP method not allowed for this route |
+| 409 | `already_processed` | Same request ID is running or has succeeded |
+| 413 | `request_too_large` | Over the size limit |
+| 429 | `rate_limited` | With `Retry-After` |
+| 500 | `internal_error` | Unexpected server error |
+| 502 | `bad_reply` | Reply failed a check |
+| 503 | `providers_unavailable` | Every allowed provider failed |
+| 503 | `check_unavailable` | A required safety check or store is down |
+
+Errors carry a code and a request ID, never prompts or keys (FAIL-03).
+
+## 3. Request order
+
+The order is ORD-01 in `rules.md`. Every exit after the reservation settles the cost and writes a log row.
+
+## 4. Masking
+
+Run over every text field, including system prompts and history (PII-01).
+
+1. Normalise a copy for matching: Bangla digits to Latin. Keep a position map so the original text is what gets replaced.
+2. Reject secrets first (PII-04). Card numbers need a length and checksum (Luhn) match.
+3. Mask email, then mobile, then NID.
+4. Replace with a placeholder carrying a random per-request tag, such as `<<PHONE_k3f9_1>>` (PII-06).
+5. Keep the mapping in a local variable for that request only (PII-05).
+
+**Known traps**
+
+- `8801XXXXXXXXX` is 13 digits, the same length as one NID form. Match mobile numbers first.
+- A 10-digit amount or transaction ID looks like an NID. Use nearby words (`NID`, `জাতীয় পরিচয়পত্র`, `TK`, `৳`, `TrxID`) and test both directions (PII-02, PII-03). The policy for a bare 10-digit number with no context is TBD.
+- Names, addresses, account numbers, and TINs are not masked (PII-10).
+
+## 5. Budget
+
+A reservation is one atomic update in PostgreSQL: it succeeds only if `spent + reserved + estimate <= limit` (FAIL-04). The estimate uses the most expensive allowed model, the maximum output length and all permitted attempts (ACC-07, ACC-08). Settlement replaces it with the billed cost. A job releases reservations left behind by a crash.
+
+Each log row stores the provider price and the BDT exchange rate used (LOG-05):
+- `USD_TO_BDT_RATE` comes from the environment with no default. Planned value: `124.96` (Bangladesh Bank reference rate, 21 December 2026, rounded).
+- Tests use their own fixed fake rate.
+- `mock-model` test price: USD 1.00 input and USD 2.00 output per 1M tokens (invented test values, not a real provider price).
+- A team budget in BDT is required, with no default.
+- Money uses `Decimal`/`NUMERIC` with enough decimal places for costs below one paisa.
+
+## 6. Cache (stage 2)
+
+Used only when all are true: the app marked the request safe (CAC-01) and nothing was masked (CAC-03).
+
+**Must match exactly:** team, app, system prompt, history, requested model, settings (CAC-02, CAC-04), plus the numbers, dates and negations found in the message (CAC-05).
+
+**Then by similarity:** the last user message against a strict threshold, TBD (CAC-06).
+
+Store only replies that passed the checks, with an expiry (CAC-07). If Qdrant or the embedding model fails, continue without the cache (FAIL-02).
+
+## 7. Routing and failover (stage 2)
+
+For `auto`: a simple, readable rule decides cheap or strong, and unsure means strong (RTE-05). The rule's signals are TBD; measure it on the test set before trying anything cleverer.
+
+On failure or timeout: the next provider on the team's allowed list, within the retry cap (RTE-01, RTE-03, RTE-04). Every attempt is logged (LOG-03). Embedding and checker calls follow the same controls (RTE-02).
+
+## 8. Injection (stage 2)
+
+Check user input and document text (INJ-01). Start with written patterns in English, Bangla and Banglish. Block clear matches; flag and log uncertain ones (INJ-04). This is one layer only and will miss attacks (INJ-02).
+
+## 9. Data
+
+| Table | Holds |
+|---|---|
+| `teams` | name, allowed providers, budget limit |
+| `apps` | team, rate limit |
+| `api_keys` | app, hash, revoked time |
+| `budget_periods` | team, period, spent, reserved |
+| `prices` | model, price, valid from |
+| `request_log` | team, app, model, tokens, time, cost, rate used, cache status, reject reason |
+| `attempts` | request, provider, outcome, tokens |
+
+No table stores prompt or reply text (LOG-02). The semantic cache does store replies; restrict access to it (PII-08).
+
+## 10. Open decisions
+
+| # | Question | Default until decided |
+|---|---|---|
+| D1 | The first idea listed output checks for toxic or off-topic replies; no rule covers them | Not built |
+| D2 | Prompt versioning and A/B tests across models | Not built |
+| D3 | Hedged requests (they can double cost) | Not built |
+| D4 | Consistent hashing across cache nodes | Not built; one Qdrant node |
+| D5 | What to do with a bare 10-digit number | TBD |
+| D6 | Which real and local models | Mock provider only |
