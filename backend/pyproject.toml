@@ -1,0 +1,46 @@
+[project]
+name = "gatewise-backend"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic==1.20.1",
+    "fastapi==0.168.1",
+    "psycopg[binary]==3.3.10",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "redis==8.2.1",
+    "sqlalchemy[asyncio]==2.1.10",
+    "uvicorn==0.58.0",
+]
+
+[tool.uv]
+add-bounds = "exact"
+exclude-newer = "7 days"
+
+[dependency-groups]
+dev = [
+    "httpx==0.29.0",
+    "pyright==1.1.414",
+    "pytest==9.2.0",
+    "ruff==0.17.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = ["integration: database integration tests"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py312"
+extend-exclude = ["evals"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pyright]
+pythonVersion = "3.12"
+venvPath = "."
+venv = ".venv"
+include = ["src", "tests"]
+typeCheckingMode = "standard"

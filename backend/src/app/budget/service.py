@@ -1,0 +1,146 @@
+"""Atomic PostgreSQL budget reservations in BDT (ACC-07, FAIL-04, LOG-06)."""
+
+import uuid
+from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import BudgetPeriod, BudgetReservation, Team
+from app.errors import GatewayError
+
+DHAKA_TZ = ZoneInfo("Asia/Dhaka")
+MONEY_QUANT = Decimal("0.000001")
+ONE_MILLION = Decimal("1000000")
+
+# Invented mock-model test prices (USD per 1M tokens) per docs/architecture.md.
+MOCK_INPUT_USD_PER_1M = Decimal("1.00")
+MOCK_OUTPUT_USD_PER_1M = Decimal("2.00")
+
+
+def dhaka_period_key(at_utc: datetime | None = None) -> str:
+    """Return YYYY-MM calendar month in Asia/Dhaka time (LOG-06)."""
+    current = at_utc if at_utc is not None else datetime.now(UTC)
+    return current.astimezone(DHAKA_TZ).strftime("%Y-%m")
+
+
+def estimate_input_tokens(messages: list[dict[str, str]]) -> int:
+    """Upper-bound input token estimate across system, history, and Bangla text."""
+    # Every BPE token is >= 1 UTF-8 byte; +4 per message covers framing tokens.
+    return sum(len(m["content"].encode("utf-8")) + 4 for m in messages)
+
+
+def compute_cost_bdt(
+    input_tokens: int,
+    output_tokens: int,
+    usd_to_bdt_rate: Decimal,
+    input_usd_per_1m: Decimal = MOCK_INPUT_USD_PER_1M,
+    output_usd_per_1m: Decimal = MOCK_OUTPUT_USD_PER_1M,
+) -> Decimal:
+    """Compute exact BDT cost using Decimal with 6 decimal places."""
+    input_usd = (Decimal(input_tokens) * input_usd_per_1m) / ONE_MILLION
+    output_usd = (Decimal(output_tokens) * output_usd_per_1m) / ONE_MILLION
+    total_bdt = (input_usd + output_usd) * usd_to_bdt_rate
+    return total_bdt.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP)
+
+
+async def reserve_budget(
+    session: AsyncSession,
+    team: Team,
+    request_id: str,
+    estimate_bdt: Decimal,
+    at_utc: datetime | None = None,
+) -> BudgetReservation:
+    """Atomically reserve worst-case cost in PostgreSQL (ACC-07, FAIL-04)."""
+    period_key = dhaka_period_key(at_utc)
+    ensure_stmt = (
+        pg_insert(BudgetPeriod)
+        .values(
+            id=uuid.uuid4(),
+            team_id=team.id,
+            period_key=period_key,
+            spent_bdt=Decimal("0"),
+            reserved_bdt=Decimal("0"),
+        )
+        .on_conflict_do_nothing(constraint="uq_budget_periods_team_period")
+    )
+    await session.execute(ensure_stmt)
+
+    reserve_stmt = (
+        update(BudgetPeriod)
+        .where(
+            BudgetPeriod.team_id == team.id,
+            BudgetPeriod.period_key == period_key,
+            (BudgetPeriod.spent_bdt + BudgetPeriod.reserved_bdt + estimate_bdt)
+            <= team.budget_limit_bdt,
+        )
+        .values(reserved_bdt=BudgetPeriod.reserved_bdt + estimate_bdt)
+        .returning(BudgetPeriod.id)
+    )
+    period_id = (await session.execute(reserve_stmt)).scalar_one_or_none()
+    if period_id is None:
+        await session.rollback()
+        raise GatewayError(status_code=402, code="budget_exceeded")
+
+    reservation = BudgetReservation(
+        team_id=team.id,
+        period_id=period_id,
+        request_id=request_id,
+        reserved_bdt=estimate_bdt,
+        status="reserved",
+    )
+    session.add(reservation)
+    await session.commit()
+    return reservation
+
+
+async def settle_reservation(
+    session: AsyncSession,
+    reservation: BudgetReservation,
+    billed_bdt: Decimal,
+) -> None:
+    """Release reserved amount and record actual billed BDT cost (ACC-07)."""
+    settle_stmt = (
+        update(BudgetPeriod)
+        .where(BudgetPeriod.id == reservation.period_id)
+        .values(
+            reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt,
+            spent_bdt=BudgetPeriod.spent_bdt + billed_bdt,
+        )
+    )
+    await session.execute(settle_stmt)
+    await session.execute(
+        update(BudgetReservation)
+        .where(BudgetReservation.id == reservation.id)
+        .values(status="settled")
+    )
+    await session.commit()
+
+
+async def release_abandoned_reservations(
+    session: AsyncSession,
+    older_than: datetime,
+) -> int:
+    """Release stale in-flight reservations left behind by a crash (ACC-07)."""
+    stale_stmt = select(BudgetReservation).where(
+        BudgetReservation.status == "reserved",
+        BudgetReservation.created_at < older_than,
+    )
+    stale_rows = list((await session.scalars(stale_stmt)).all())
+    for reservation in stale_rows:
+        await session.execute(
+            update(BudgetPeriod)
+            .where(BudgetPeriod.id == reservation.period_id)
+            .values(reserved_bdt=BudgetPeriod.reserved_bdt - reservation.reserved_bdt)
+        )
+        await session.execute(
+            update(BudgetReservation)
+            .where(BudgetReservation.id == reservation.id)
+            .values(status="released")
+        )
+    if stale_rows:
+        await session.commit()
+    return len(stale_rows)
