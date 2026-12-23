@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import Annotated
 
+import httpx
 from fastapi import APIRouter, Depends, FastAPI, Request
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -24,6 +25,7 @@ from app.errors import (
     parse_or_new_request_id,
     register_exception_handlers,
 )
+from app.limits import get_redis_client
 from app.pipeline import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -71,8 +73,13 @@ async def _log_retention_loop(
 
 @asynccontextmanager
 async def _app_lifespan(application: FastAPI) -> AsyncIterator[None]:
-    """Start automatic background tasks when DB is configured."""
+    """Start shared clients and automatic background tasks."""
     active_settings: Settings = application.state.settings
+    application.state.redis_client = get_redis_client(active_settings.redis_url)
+    application.state.http_client = httpx.AsyncClient(
+        timeout=active_settings.provider_timeout_seconds,
+        verify=True,
+    )
     sweep_task: asyncio.Task[None] | None = None
     retention_task: asyncio.Task[None] | None = None
     if active_settings.database_url:
@@ -96,6 +103,8 @@ async def _app_lifespan(application: FastAPI) -> AsyncIterator[None]:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+        await application.state.redis_client.aclose()
+        await application.state.http_client.aclose()
         db_engine = getattr(application.state, "db_engine", None)
         if db_engine is not None:
             await db_engine.dispose()
@@ -155,6 +164,7 @@ async def chat_completions(
 ) -> ChatCompletionResponse:
     """OpenAI-compatible chat completions endpoint (ACC-05, ORD-01)."""
     raw_body = await request.body()
+    cache_safe = request.headers.get("X-Cache-Safe", "").strip().lower() == "true"
     return await run_chat_pipeline(
         auth_header=request.headers.get("Authorization", ""),
         payload=payload,
@@ -162,6 +172,9 @@ async def chat_completions(
         body_bytes=len(raw_body),
         settings=request.app.state.settings,
         session=session,
+        cache_safe=cache_safe,
+        redis_client=getattr(request.app.state, "redis_client", None),
+        http_client=getattr(request.app.state, "http_client", None),
     )
 
 

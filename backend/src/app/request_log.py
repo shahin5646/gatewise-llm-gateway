@@ -31,6 +31,7 @@ async def record_request_log(
     status_code: int,
     reject_reason: str | None,
     attempts: list[AttemptRecord],
+    injection_status: str = "clean",
 ) -> None:
     """Persist one request_logs row and its provider_attempts without any text."""
     log_id = uuid.uuid4()
@@ -48,6 +49,7 @@ async def record_request_log(
         output_usd_per_1m=output_usd_per_1m,
         usd_to_bdt_rate=usd_to_bdt_rate,
         cache_status=cache_status,
+        injection_status=injection_status,
         status_code=status_code,
         reject_reason=reject_reason,
     )
@@ -68,7 +70,13 @@ async def record_request_log(
                 completion_tokens=attempt.completion_tokens,
             )
         )
-    await session.commit()
+    if attempts:
+        await session.flush()
+    if not (
+        isinstance(getattr(session, "info", None), dict)
+        and session.info.get("_defer_commit")
+    ):
+        await session.commit()
 
 
 async def purge_expired_logs(

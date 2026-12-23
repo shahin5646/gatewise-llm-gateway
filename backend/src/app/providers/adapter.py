@@ -1,17 +1,24 @@
 """Provider adapter with TLS, allowlists, pinned models, retry and timeout caps."""
 
+from decimal import Decimal
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
+from redis.asyncio import Redis
 
 from app.config import Settings
 from app.db.models import Team
 from app.errors import GatewayError
+from app.providers.circuit_breaker import (
+    is_circuit_open,
+    record_provider_failure,
+    record_provider_success,
+)
 from app.providers.mock import MockProviderResult, call_mock_provider
 
 KNOWN_PROVIDERS: frozenset[str] = frozenset(
-    {"mock", "openai", "anthropic", "gemini", "local"}
+    {"mock", "mock-backup", "openai", "anthropic", "gemini", "local"}
 )
 
 _LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -23,14 +30,33 @@ class ProviderSpec(BaseModel):
     provider: str
     pinned_model: str
     endpoint_url: str = ""
+    input_usd_per_1m: Decimal = Decimal("1.00")
+    output_usd_per_1m: Decimal = Decimal("2.00")
 
 
 # RTE-06: pin exact model versions rather than floating aliases.
+# Mock prices below are invented test values, not real provider prices.
 PINNED_MODELS: dict[str, ProviderSpec] = {
     "mock-model": ProviderSpec(
         provider="mock",
         pinned_model="mock-model",
         endpoint_url="",
+        input_usd_per_1m=Decimal("1.00"),
+        output_usd_per_1m=Decimal("2.00"),
+    ),
+    "mock-strong": ProviderSpec(
+        provider="mock",
+        pinned_model="mock-strong",
+        endpoint_url="",
+        input_usd_per_1m=Decimal("5.00"),
+        output_usd_per_1m=Decimal("15.00"),
+    ),
+    "mock-backup": ProviderSpec(
+        provider="mock-backup",
+        pinned_model="mock-backup",
+        endpoint_url="",
+        input_usd_per_1m=Decimal("1.00"),
+        output_usd_per_1m=Decimal("2.00"),
     ),
 }
 
@@ -107,6 +133,44 @@ def resolve_provider_spec(requested_model: str, team: Team) -> ProviderSpec:
     ):
         raise GatewayError(status_code=400, code="model_not_allowed")
     return spec
+
+
+def get_model_prices(model_name: str) -> tuple[Decimal, Decimal]:
+    """Return (input_usd_per_1m, output_usd_per_1m) for a pinned model."""
+    spec = PINNED_MODELS.get(model_name)
+    if spec is None:
+        return Decimal("1.00"), Decimal("2.00")
+    return spec.input_usd_per_1m, spec.output_usd_per_1m
+
+
+def max_allowed_model_prices(team: Team) -> tuple[Decimal, Decimal]:
+    """Return max (input, output) USD/1M prices across team's allowed models."""
+    max_in = Decimal("0")
+    max_out = Decimal("0")
+    for model_name in team.allowed_models:
+        spec = PINNED_MODELS.get(model_name)
+        if spec is not None and spec.provider in team.allowed_providers:
+            max_in = max(max_in, spec.input_usd_per_1m)
+            max_out = max(max_out, spec.output_usd_per_1m)
+    if max_in == 0 and max_out == 0:
+        return Decimal("1.00"), Decimal("2.00")
+    return max_in, max_out
+
+
+def resolve_provider_candidates(requested_model: str, team: Team) -> list[ProviderSpec]:
+    """Resolve primary spec plus any approved backup specs on team allowlist."""
+    primary = resolve_provider_spec(requested_model, team)
+    candidates: list[ProviderSpec] = [primary]
+    for candidate_model in team.allowed_models:
+        spec = PINNED_MODELS.get(candidate_model)
+        if (
+            spec is not None
+            and spec.provider in team.allowed_providers
+            and spec.pinned_model != primary.pinned_model
+            and all(c.pinned_model != spec.pinned_model for c in candidates)
+        ):
+            candidates.append(spec)
+    return candidates
 
 
 def _is_retryable_status(status_code: int) -> bool:
@@ -194,47 +258,120 @@ async def call_provider(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     spec_override: ProviderSpec | None = None,
+    candidates_override: list[ProviderSpec] | None = None,
     attempts_out: list[AttemptRecord] | None = None,
+    redis_client: Redis | None = None,
+    http_client: httpx.AsyncClient | None = None,
 ) -> ProviderCallResult:
-    """Call an allowed provider with TLS, timeout, and retry caps."""
-    spec = (
-        spec_override
-        if spec_override is not None
-        else resolve_provider_spec(requested_model, team)
-    )
+    """Call an allowed provider with circuit breaker, backup failover, and caps."""
+    if candidates_override is not None:
+        candidates = candidates_override
+    elif spec_override is not None:
+        candidates = [spec_override]
+    else:
+        candidates = resolve_provider_candidates(requested_model, team)
+
     attempts: list[AttemptRecord] = attempts_out if attempts_out is not None else []
-
-    if spec.provider == "mock" and transport is None and not spec.endpoint_url:
-        result = await call_mock_provider(spec.pinned_model, messages)
-        attempts.append(
-            AttemptRecord(
-                provider=spec.provider,
-                model=spec.pinned_model,
-                attempt=1,
-                outcome="success",
-                status_code=200,
-                prompt_tokens=result.prompt_tokens,
-                completion_tokens=result.completion_tokens,
-            )
-        )
-        return ProviderCallResult(result=result, attempts=attempts)
-
-    validate_provider_url(spec.endpoint_url)
     max_attempts = 1 + max(0, settings.max_retries)
 
-    async with httpx.AsyncClient(
-        timeout=settings.provider_timeout_seconds,
-        verify=True,
-        transport=transport,
-    ) as client:
-        for attempt_num in range(1, max_attempts + 1):
+    for spec in candidates:
+        if spec.endpoint_url:
+            validate_provider_url(spec.endpoint_url)
+
+    # RTE-07: filter out providers whose circuit breaker is open.
+    active_candidates: list[ProviderSpec] = []
+    for spec in candidates:
+        if await is_circuit_open(redis_client, spec.provider):
+            attempts.append(
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=0,
+                    outcome="circuit_open_skipped",
+                )
+            )
+        else:
+            active_candidates.append(spec)
+
+    if not active_candidates:
+        raise GatewayError(status_code=503, code="providers_unavailable")
+
+    owns_client = http_client is None or transport is not None
+    client: httpx.AsyncClient | None = None
+    try:
+        for attempt_idx in range(max_attempts):
+            attempt_num = attempt_idx + 1
+            spec = active_candidates[min(attempt_idx, len(active_candidates) - 1)]
+
+            if (
+                spec.provider in {"mock", "mock-backup"}
+                and transport is None
+                and not spec.endpoint_url
+            ):
+                try:
+                    result = await call_mock_provider(spec.pinned_model, messages)
+                except GatewayError as exc:
+                    if exc.status_code == 503:
+                        attempts.append(
+                            AttemptRecord(
+                                provider=spec.provider,
+                                model=spec.pinned_model,
+                                attempt=attempt_num,
+                                outcome="retryable_status",
+                                status_code=503,
+                            )
+                        )
+                        await record_provider_failure(
+                            redis_client,
+                            spec.provider,
+                            failure_threshold=settings.circuit_breaker_failure_threshold,
+                            cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                        )
+                        continue
+                    raise
+                await record_provider_success(redis_client, spec.provider)
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome="success",
+                        status_code=200,
+                        prompt_tokens=result.prompt_tokens,
+                        completion_tokens=result.completion_tokens,
+                    )
+                )
+                return ProviderCallResult(result=result, attempts=attempts)
+
+            if client is None:
+                client = (
+                    httpx.AsyncClient(
+                        timeout=settings.provider_timeout_seconds,
+                        verify=True,
+                        transport=transport,
+                    )
+                    if owns_client
+                    else http_client
+                )
+            assert client is not None
             result, record, should_retry = await _execute_http_attempt(
                 client, spec, messages, attempt_num
             )
             attempts.append(record)
             if result is not None:
+                await record_provider_success(redis_client, spec.provider)
                 return ProviderCallResult(result=result, attempts=attempts)
-            if not should_retry:
+            if should_retry:
+                await record_provider_failure(
+                    redis_client,
+                    spec.provider,
+                    failure_threshold=settings.circuit_breaker_failure_threshold,
+                    cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                )
+            else:
                 break
+    finally:
+        if owns_client and client is not None:
+            await client.aclose()
 
     raise GatewayError(status_code=503, code="providers_unavailable")

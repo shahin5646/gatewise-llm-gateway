@@ -125,7 +125,11 @@ async def settle_reservation(
                 spent_bdt=BudgetPeriod.spent_bdt + billed_bdt,
             )
         )
-        await session.commit()
+        if not (
+            isinstance(getattr(session, "info", None), dict)
+            and session.info.get("_defer_commit")
+        ):
+            await session.commit()
         return
 
     # If the sweeper already released reserved_bdt, record spent_bdt once without
@@ -146,7 +150,11 @@ async def settle_reservation(
             .where(BudgetPeriod.id == reservation.period_id)
             .values(spent_bdt=BudgetPeriod.spent_bdt + billed_bdt)
         )
-        await session.commit()
+        if not (
+            isinstance(getattr(session, "info", None), dict)
+            and session.info.get("_defer_commit")
+        ):
+            await session.commit()
 
 
 async def release_abandoned_reservations(

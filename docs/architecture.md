@@ -92,7 +92,12 @@ On failure or timeout: the next provider on the team's allowed list, within the 
 
 ## 8. Injection (stage 2)
 
-Check user input and document text (INJ-01). Start with written patterns in English, Bangla and Banglish. Block clear matches; flag and log uncertain ones (INJ-04). This is one layer only and will miss attacks (INJ-02).
+Check user input and document text (INJ-01). Start with written patterns in English, Bangla and Banglish. Block clear matches (`403 injection_blocked`); flag and log uncertain ones (`injection_flagged` in app logs and `injection_status="flagged"` in `request_logs`) without logging prompt text (INJ-04, PII-07).
+
+**Known limits (INJ-02):**
+- Written patterns are one layer only and will miss novel paraphrases, multi-turn gradual steering, encoded/obfuscated payloads (such as base64), and domain-specific social engineering.
+- Uncertain matches are flagged rather than blocked to avoid false positives on normal queries, so flagged requests still reach the model.
+- Apps must treat every reply as untrusted and never let model output trigger payments or account changes by itself (INJ-03, REP-03).
 
 ## 9. Data
 

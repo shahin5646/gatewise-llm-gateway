@@ -247,8 +247,8 @@ Set each one before testing it.
 | Value | Used by | Setting |
 | --- | --- | --- |
 | Pass marks: masking, wrong cache hits, added delay, error rate | TEST-05 | Masking misses: 0 on hand-written cases, at most 1% on generated data; Wrongly masked amounts or transaction IDs: at most 1%; Wrong cache hits: 0 on near-miss cases; Added delay: p95 at most 100 ms with the mock provider; Error rate in load test: below 1% |
-| Cache similarity threshold | CAC-06 | TBD |
-| Cache expiry | CAC-07 | TBD |
+| Cache similarity threshold | CAC-06 | 0.95 (cosine similarity) |
+| Cache expiry | CAC-07 | 86400 seconds (24 hours) |
 | Rate and request size limits | ACC-06 | 60 requests/min per app; 65536 bytes max request |
 | Maximum output length | ACC-08 | 1024 tokens |
 | Retry limit and timeouts | RTE-04 | 1 retry (max 2 attempts), 30s timeout |

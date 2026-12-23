@@ -1,0 +1,44 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: Gatewise Alerts
+    folder: Gatewise
+    interval: 1m
+    rules:
+      - uid: gatewise-budget-80
+        title: Budget Nearly Used (80%)
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: Gatewise PostgreSQL
+            model:
+              rawSql: "SELECT team_name, (spent_bdt + reserved_bdt) * 100.0 / NULLIF(budget_limit_bdt, 0) AS used_pct FROM v_dashboard_spend;"
+              format: table
+        for: 0m
+        annotations:
+          summary: "Team budget reached 80% of monthly limit."
+      - uid: gatewise-error-rate-5
+        title: High Server/Provider Error Rate (5% over 5m, min 20 requests)
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: Gatewise PostgreSQL
+            model:
+              rawSql: "SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE status_code >= 500) AS errors FROM request_logs WHERE created_at >= NOW() - INTERVAL '5 minutes';"
+              format: table
+        for: 0m
+        annotations:
+          summary: "Gateway server/provider error rate reached 5% over 5 minutes."
+      - uid: gatewise-provider-failures-5
+        title: Provider Failures (5 in 5m)
+        condition: C
+        data:
+          - refId: A
+            datasourceUid: Gatewise PostgreSQL
+            model:
+              rawSql: "SELECT provider, COUNT(*) AS failures FROM provider_attempts WHERE created_at >= NOW() - INTERVAL '5 minutes' AND outcome NOT IN ('success', 'circuit_open_skipped') GROUP BY provider;"
+              format: table
+        for: 0m
+        annotations:
+          summary: "Provider reached 5 failed attempts in 5 minutes."

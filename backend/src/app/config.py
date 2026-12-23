@@ -21,14 +21,28 @@ class Settings(BaseSettings):
     local_model_url: str = ""
     # ACC-06, ACC-08: configurable limits and Redis store.
     redis_url: str = "redis://localhost:6379/0"
+    # RTE-05, RTE-08: cheap/strong routing models.
+    cheap_model: str = "mock-model"
+    strong_model: str = "mock-strong"
+    # CAC-01..07, PII-08: Qdrant semantic cache store.
+    qdrant_url: str = "http://localhost:6333"
+    qdrant_api_key: str = ""
+    cache_similarity_threshold: float = 0.95
+    cache_ttl_seconds: int = 86400
     max_request_bytes: int = 65536
     max_output_tokens: int = 1024
     rate_limit_per_minute: int = 60
-    # RTE-04: configurable timeout and retry cap.
+    # RTE-04, RTE-07: configurable timeout, retry cap, and circuit breaker.
     provider_timeout_seconds: float = 30.0
     max_retries: int = 1
+    circuit_breaker_failure_threshold: int = 3
+    circuit_breaker_cooldown_seconds: int = 30
     # LOG-07: retain logs for at least 31 days (default 90).
     log_retention_days: int = 90
+    # LOG-09: configurable alert thresholds.
+    budget_alert_percent: int = 80
+    error_rate_alert_percent: int = 5
+    provider_failure_alert_count: int = 5
     # LOG-05: USD_TO_BDT_RATE comes from environment with no default.
     usd_to_bdt_rate: Decimal | None = None
 
@@ -37,7 +51,13 @@ class Settings(BaseSettings):
         "max_output_tokens",
         "rate_limit_per_minute",
         "max_retries",
+        "circuit_breaker_failure_threshold",
+        "circuit_breaker_cooldown_seconds",
         "log_retention_days",
+        "cache_ttl_seconds",
+        "budget_alert_percent",
+        "error_rate_alert_percent",
+        "provider_failure_alert_count",
         mode="before",
     )
     @classmethod
@@ -48,9 +68,36 @@ class Settings(BaseSettings):
                 "max_output_tokens": 1024,
                 "rate_limit_per_minute": 60,
                 "max_retries": 1,
+                "circuit_breaker_failure_threshold": 3,
+                "circuit_breaker_cooldown_seconds": 30,
                 "log_retention_days": 90,
+                "cache_ttl_seconds": 86400,
+                "budget_alert_percent": 80,
+                "error_rate_alert_percent": 5,
+                "provider_failure_alert_count": 5,
             }
             return defaults[str(info.field_name)]
+        return value
+
+    @field_validator("cache_similarity_threshold", mode="before")
+    @classmethod
+    def _default_empty_similarity(cls, value: object) -> object:
+        if value == "" or value is None:
+            return 0.95
+        return value
+
+    @field_validator("cache_similarity_threshold")
+    @classmethod
+    def _validate_cache_similarity_threshold(cls, value: float) -> float:
+        if not 0.0 < value <= 1.0:
+            raise ValueError("CACHE_SIMILARITY_THRESHOLD must be in (0, 1]")
+        return value
+
+    @field_validator("cache_ttl_seconds")
+    @classmethod
+    def _validate_cache_ttl_seconds(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("CACHE_TTL_SECONDS must be at least 1")
         return value
 
     @field_validator("log_retention_days")
@@ -72,6 +119,22 @@ class Settings(BaseSettings):
     def _default_empty_redis_url(cls, value: object) -> object:
         if value == "" or value is None:
             return "redis://localhost:6379/0"
+        return value
+
+    @field_validator("cheap_model", "strong_model", mode="before")
+    @classmethod
+    def _default_empty_routing_model(
+        cls, value: object, info: ValidationInfo
+    ) -> object:
+        if value == "" or value is None:
+            return "mock-model" if info.field_name == "cheap_model" else "mock-strong"
+        return value
+
+    @field_validator("qdrant_url", mode="before")
+    @classmethod
+    def _default_empty_qdrant_url(cls, value: object) -> object:
+        if value == "" or value is None:
+            return "http://localhost:6333"
         return value
 
     @field_validator("usd_to_bdt_rate", mode="before")

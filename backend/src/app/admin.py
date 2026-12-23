@@ -10,14 +10,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.alerts import AlertItem, evaluate_alerts
 from app.auth.admin import require_admin
 from app.auth.keys import generate_api_key
 from app.budget import (
     release_abandoned_reservations,
     validate_abandoned_max_age_minutes,
 )
+from app.cache import clear_cache, get_qdrant_client
 from app.config import Settings
-from app.db.models import ApiKey, App, Team
+from app.db.models import ApiKey, App, AuditLog, Team
 from app.db.session import get_db_session
 from app.errors import GatewayError
 from app.providers.adapter import validate_allowed_models, validate_allowed_providers
@@ -76,6 +78,15 @@ class ReleaseAbandonedResponse(BaseModel):
     released: int
 
 
+class ClearCacheResponse(BaseModel):
+    cleared: bool = True
+    scope: str
+
+
+class UpdateTeamBudgetRequest(BaseModel):
+    budget_limit_bdt: Decimal = Field(gt=Decimal("0"))
+
+
 DbSession = Annotated[AsyncSession, Depends(get_db_session)]
 
 
@@ -95,10 +106,54 @@ async def create_team(
     )
     session.add(team)
     try:
+        await session.flush()
+        session.add(
+            AuditLog(
+                action="team_created",
+                target_type="team",
+                target_id=str(team.id),
+                detail={"budget_limit_bdt": str(payload.budget_limit_bdt)},
+            )
+        )
         await session.commit()
     except IntegrityError:
         await session.rollback()
         raise GatewayError(status_code=400, code="invalid_request") from None
+    await session.refresh(team)
+    return TeamResponse(
+        id=team.id,
+        name=team.name,
+        budget_limit_bdt=team.budget_limit_bdt,
+        allowed_providers=team.allowed_providers,
+        allowed_models=team.allowed_models,
+        created_at=team.created_at,
+    )
+
+
+@admin_router.patch("/teams/{team_id}/budget", response_model=TeamResponse)
+async def update_team_budget(
+    team_id: uuid.UUID,
+    payload: UpdateTeamBudgetRequest,
+    session: DbSession,
+) -> TeamResponse:
+    """Update a team's monthly BDT budget and record an audit log (LOG-10)."""
+    team = await session.get(Team, team_id)
+    if team is None:
+        raise GatewayError(status_code=404, code="not_found")
+    old_budget = str(team.budget_limit_bdt)
+    team.budget_limit_bdt = payload.budget_limit_bdt
+    session.add(
+        AuditLog(
+            action="team_budget_updated",
+            target_type="team",
+            target_id=str(team.id),
+            detail={
+                "old_budget_bdt": old_budget,
+                "new_budget_bdt": str(payload.budget_limit_bdt),
+            },
+        )
+    )
+    await session.commit()
     await session.refresh(team)
     return TeamResponse(
         id=team.id,
@@ -149,6 +204,15 @@ async def create_api_key(
     raw_key, key_hash = generate_api_key()
     api_key = ApiKey(app_id=payload.app_id, key_hash=key_hash)
     session.add(api_key)
+    await session.flush()
+    session.add(
+        AuditLog(
+            action="key_created",
+            target_type="api_key",
+            target_id=str(api_key.id),
+            detail={"app_id": str(payload.app_id)},
+        )
+    )
     await session.commit()
     await session.refresh(api_key)
     return ApiKeyCreatedResponse(
@@ -173,6 +237,14 @@ async def revoke_api_key(
     if revoked_at is None:
         revoked_at = datetime.now(UTC)
         api_key.revoked_at = revoked_at
+        session.add(
+            AuditLog(
+                action="key_revoked",
+                target_type="api_key",
+                target_id=str(api_key.id),
+                detail={"app_id": str(api_key.app_id)},
+            )
+        )
         await session.commit()
         await session.refresh(api_key)
     return ApiKeyRevokedResponse(id=api_key.id, revoked_at=revoked_at)
@@ -192,3 +264,30 @@ async def release_abandoned(
     cutoff = datetime.now(UTC) - timedelta(minutes=valid_minutes)
     released = await release_abandoned_reservations(session, cutoff)
     return ReleaseAbandonedResponse(released=released)
+
+
+@admin_router.post("/cache/clear", response_model=ClearCacheResponse)
+async def clear_semantic_cache(
+    request: Request,
+    team_id: uuid.UUID | None = None,
+    app_id: uuid.UUID | None = None,
+) -> ClearCacheResponse:
+    """Clear semantic cache entries globally or scoped to a team/app (CAC-08)."""
+    settings: Settings = request.app.state.settings
+    qdrant_client = get_qdrant_client(settings)
+    try:
+        await clear_cache(qdrant_client, team_id=team_id, app_id=app_id)
+    finally:
+        await qdrant_client.close()
+    scope = "app" if app_id is not None else ("team" if team_id is not None else "all")
+    return ClearCacheResponse(cleared=True, scope=scope)
+
+
+@admin_router.get("/alerts", response_model=list[AlertItem])
+async def get_alerts(
+    request: Request,
+    session: DbSession,
+) -> list[AlertItem]:
+    """Evaluate and return active operational alerts (LOG-09)."""
+    settings: Settings = request.app.state.settings
+    return await evaluate_alerts(session, settings)

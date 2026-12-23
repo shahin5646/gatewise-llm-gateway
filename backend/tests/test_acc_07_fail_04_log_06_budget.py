@@ -33,7 +33,7 @@ from app.config import (
     get_settings,
     normalize_database_url,
 )
-from app.db.models import ApiKey, App, BudgetPeriod, Team
+from app.db.models import ApiKey, App, BudgetPeriod, BudgetReservation, Team
 from app.errors import GatewayError
 from app.main import create_app
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
@@ -372,4 +372,102 @@ async def test_acc_07_abandoned_reservation_released_via_admin() -> None:
         db_engine = getattr(app.state, "db_engine", None)
         if db_engine is not None:
             await db_engine.dispose()
+        await async_engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_acc_07_log_insert_failure_never_loses_money(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_url = _ensure_test_db()
+    async_engine = create_async_engine(normalize_database_url(test_url))
+    session_factory = async_sessionmaker(async_engine, expire_on_commit=False)
+
+    team_id = uuid.uuid4()
+    app_id = uuid.uuid4()
+    key_id = uuid.uuid4()
+    req_id = str(uuid.uuid4())
+    try:
+        async with session_factory() as session:
+            team = Team(
+                id=team_id,
+                name=f"log-fail-{uuid.uuid4().hex[:8]}",
+                budget_limit_bdt=Decimal("100.000000"),
+                allowed_providers=["mock"],
+                allowed_models=["mock-model"],
+            )
+            app_row = App(id=app_id, team_id=team_id, name="log-fail-app")
+            key_row = ApiKey(
+                id=key_id,
+                app_id=app_id,
+                key_hash="logfail_hash_" + uuid.uuid4().hex,
+            )
+            session.add(team)
+            await session.flush()
+            session.add(app_row)
+            await session.flush()
+            session.add(key_row)
+            await session.commit()
+
+            dummy_auth = AuthenticatedApp(team=team, app=app_row, api_key=key_row)
+            monkeypatch.setattr(
+                pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+            )
+            monkeypatch.setattr(
+                pipeline, "acquire_request_id", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "enforce_rate_limit", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline,
+                "record_request_log",
+                AsyncMock(side_effect=RuntimeError("simulated-log-insert-failure")),
+            )
+
+            resp = await run_chat_pipeline(
+                auth_header="Bearer gw_dummy",
+                payload=ChatCompletionRequest(
+                    model="auto",
+                    messages=[ChatMessage(role="user", content="Hi")],
+                    max_tokens=16,
+                ),
+                request_id=req_id,
+                body_bytes=32,
+                settings=Settings(
+                    database_url=test_url, usd_to_bdt_rate=Decimal("124.96")
+                ),
+                session=session,
+                redis_client=AsyncMock(
+                    exists=AsyncMock(return_value=0),
+                    get=AsyncMock(return_value=None),
+                ),
+            )
+            assert resp.choices[0].message.content == "mock-reply: ok"
+
+        async with session_factory() as check_session:
+            reservation = await check_session.scalar(
+                select(BudgetReservation).where(BudgetReservation.request_id == req_id)
+            )
+            assert reservation is not None
+            assert reservation.status == "settled"
+            period = await check_session.scalar(
+                select(BudgetPeriod).where(BudgetPeriod.team_id == team_id)
+            )
+            assert period is not None
+            assert period.reserved_bdt == Decimal("0")
+            assert period.spent_bdt > Decimal("0")
+
+            team_row = await check_session.get(Team, team_id)
+            if team_row is not None:
+                await check_session.delete(team_row)
+                await check_session.commit()
+    finally:
         await async_engine.dispose()
