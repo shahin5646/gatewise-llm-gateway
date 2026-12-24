@@ -2,84 +2,23 @@
 
 [![CI](https://github.com/shahin5646/gatewise-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shahin5646/gatewise-llm-gateway/actions/workflows/ci.yml)
 
-Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fintech created for this project. All company details, customer scenarios, and test data in this repository are made up.
+Gatewise is a production-style LLM gateway for **Kolpona Pay**, a fictional Bangladeshi fintech created for this portfolio project.
+It enforces per-app keys, monthly BDT budgets, multilingual PII masking, output link/canary guards, bounded failover, and metadata-only Grafana observability.
+All company details, customer scenarios, and test data in this repository are made up.
 
-> **Test scope:** Automated end-to-end tests and load benchmarks in this repository were measured against the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs. Live runs against Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`) on 24–25 December 2026 include 1 smoke call (`200 OK`, `531 ms`), an 18-prompt EN/BN/Banglish run (`7 of 18` `200 OK`, `11 of 18` `502 bad_reply` at `max_tokens=200`), and 1 real failover from a closed local port to Groq (`200 OK` in `provider_attempts`). No cost savings or answer quality claims are made.
+![Grafana dashboard](docs/images/dashboard.png)
+*Grafana dashboard with local demo traffic against the mock provider*
 
-## Implemented Features & Verification
+## Highlights (Measured)
 
-| Feature | Implementation | Proving Test / Command |
-| --- | --- | --- |
-| Access, limits & request-ID dedup | Per-app hashed revocable keys; Redis sliding-window rate limits, size/token caps, request-ID dedup | `test_acc_01_02_db_keys.py`, `test_acc_03_11_admin.py`, `test_acc_06_08_09_limits.py`, `loadtests/test_redis_restart.py` |
-| BDT budgets & atomic reserve/settle | Monthly `Asia/Dhaka` `budget_periods`, pre-call reserve, post-call settle, abandoned-reservation release | `test_acc_07_fail_04_log_06_budget.py`, `test_test_03_isolation_and_concurrency.py`, `loadtests/test_budget_race_4w.py` |
-| PII masking & secret rejection | Regex/context masking for mobile numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py`, `scripts/eval_safety.py` |
-| Pattern-based prompt-injection check | Regex/keyword classifier (`clear_attack` blocked `403`, `uncertain` flagged and logged); provides **no** effective injection protection on unseen phrasing | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py` (`2/9` attacks missed), `scripts/eval_safety.py` (`0/30` caught on AI-written held-out) |
-| Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Cache-Safe: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
-| Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; shared OpenAI-compatible HTTP path (`groq` `openai/gpt-oss-20b` + `openai` base URL/auth/usage parsing) | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (mock provider and `httpx.MockTransport` stubs; 1 live failover from closed local port to Groq `openai/gpt-oss-20b` recorded in `provider_attempts` on 25 December 2026) |
-| Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
-| GPG-encrypted PostgreSQL backups | `scripts/backup_pg.sh` & `scripts/restore_pg.sh` | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
+- **Multi-team throughput (`mock`):** `345.88 req/s`, `p95 = 36.35 ms` (`4` workers, `10` VUs, `5` teams, `0.00%` errors); `1` team misses `100 ms` (`120.56 ms`) due to `budget_periods` row locking ([load-test-report.md](docs/load-test-report.md)).
+- **Live Groq & real failover (`real`):** On 25 Dec 2026 against `openai/gpt-oss-20b`, `7 of 18` multilingual prompts returned `200 OK` (`p50 = 485 ms`, `11` rejected `502 bad_reply` at `max_tokens=200`), and `1` closed-port primary failed over to Groq in `provider_attempts` (`200 OK`, `2858 ms`).
+- **Multilingual PII & output guards (`mock` / eval):** `0 of 30` PII misses on [dev.jsonl](backend/evals/dev.jsonl) and `3 of 30` on the AI-written private held-out set; per-request canary hex and per-app `allowed_domains` checked on live and cached replies.
+- **CI & tests (`mock` + local containers):** `141` automated tests, `ruff`, and `pyright` pass in GitHub Actions on every push with no live provider calls.
 
-## Request Flow
+> **Test scope:** Automated tests and load benchmarks use the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs; live runs used Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`). No cost savings or answer quality claims are made.
 
-```mermaid
-flowchart TD
-    Req["POST /v1/chat/completions"] --> Auth["1. App key check"]
-    Auth --> ReqId["2. Request-ID dedup (Redis)"]
-    ReqId --> Limits["3. Rate, size & output limits"]
-    Limits --> Mask["4. Secret rejection & PII masking"]
-    Mask --> Reserve["5. Atomic BDT budget reserve (COMMIT)"]
-    Reserve --> Inj["6. Pattern-based injection check"]
-    Inj --> Cache{"7. Qdrant hash-vector cache hit? (opt-in, unmasked)"}
-    Cache -- Hit --> SettleLog["13. Log insert + budget settle (1 COMMIT)"]
-    Cache -- Miss --> Route["8. Model routing (auto or explicit)"]
-    Route --> Provider["9. Provider call + circuit breaker + failover"]
-    Provider --> Reply["10. Reply checks & leak scan"]
-    Reply --> CacheSave["11. Cache save (if allowed)"]
-    CacheSave --> Restore["12. Placeholder restore"]
-    Restore --> SettleLog
-    SettleLog --> Resp["200 Response"]
-```
-
-- Failures at steps 1–5, 6, 9, or 10 fail closed with a safe error response (never echoing keys or prompts).
-- Any exit after step 5 settles the reservation (actual usage if known, full reserved amount if the provider was called and usage is unknown, or `0` before the provider call).
-
-## Measured Load-Test Results (`mock provider`)
-
-Measured with `grafana/k6` (`60s` per run, `RATE_LIMIT_PER_MINUTE=100000`, `budget_limit_bdt=100000.000000`, `USD_TO_BDT_RATE=124.96`, `gateway_test` DB, target `p95 <= 100 ms`). Medians of 3 runs at `10` VUs (`0.00%` errors in every run):
-
-| Scenario | Provider | Workers | VUs (Users) | Teams | Req/sec | `p50` | `p95` | `p99` | `p95 <= 100 ms` |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Single team | `mock` | `1` | `10` | `1` | `139.67/s` | `63.55 ms` | `136.01 ms` | `180.94 ms` | FAIL |
-| Multi-team | `mock` | `1` | `10` | `5` | `164.71/s` | `59.39 ms` | `73.62 ms` | `103.57 ms` | PASS |
-| Single team | `mock` | `4` | `10` | `1` | `157.00/s` | `56.86 ms` | `120.56 ms` | `160.00 ms` | FAIL |
-| Multi-team | `mock` | `4` | `10` | `5` | `345.88/s` | `28.12 ms` | `36.35 ms` | `42.85 ms` | PASS |
-
-Measured on commit `46c54a7` on a local Windows laptop. A later rerun of the same commit was about 10% slower, so treat these as indicative, not exact.
-
-Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md).
-
-## Live Groq & Failover Results (`real provider`)
-
-Measured on **25 December 2026** against Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`, `max_tokens=200`, `6` req/min) through the local gateway:
-
-- **18 made-up prompts (`6` EN, `6` BN, `6` Banglish, `MAX_RETRIES=0`):**
-  - **Outcomes:** `7 of 18` returned `200 OK`; `11 of 18` returned `502 bad_reply` (rejected by output validation — e.g., `finish_reason="length"` truncation at `max_tokens=200` with reasoning tokens, or domain mentions with `allowed_domains=[]`).
-  - **Latency (of `200 OK` calls):** median `485 ms`, slowest `562 ms`.
-  - **Tokens & notional cost:** `1,548` estimated input tokens vs. `2,098` billed prompt tokens, `2,973` completion tokens; `0.131115 BDT` (`$0.001049 USD` at `124.96 BDT/USD`).
-- **Real failover (`MAX_RETRIES=1`, `request_id=76041130-b778-460a-bae8-1c3564d35aaa`):**
-  - Primary `openai` pointed at closed local port `127.0.0.1:19999` failed (`provider_attempts` `attempt_number=1`, `outcome=connection_error`), then failed over to `groq` `openai/gpt-oss-20b` (`attempt_number=2`, `outcome=success`, `200 OK`, `116` prompt / `56` completion tokens, `2858 ms`, `0.003186 BDT`).
-
-## Known Limits
-
-1. **Limited live provider coverage (and hidden prompt tokens):** Most routing, circuit-breaker, and OpenAI-compatible tests use `mock`/`mock-backup` and `httpx.MockTransport` stubs, supplemented by the 24–25 December 2026 live Groq runs above (`1` smoke call, `18` multilingual prompts with `11` `502 bad_reply` rejections at `max_tokens=200`, and `1` closed-port-to-Groq failover). In the first live call, Groq billed `83` input tokens against a `55`-token estimate because of hidden prompt/template tokens, and in the 18-prompt run Groq billed `2,098` prompt tokens against `1,548` estimated input tokens; this led to adding configurable per-provider input token overhead (`GROQ_INPUT_TOKEN_OVERHEAD=200`) to budget reservations. The input overhead is a heuristic margin: if a provider bills more, the real cost is recorded and a warning is logged, so a team can exceed its limit. No Anthropic or Gemini adapters or neural embedding models have been run.
-2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`), wrong cache hits were `0` at threshold `0.95`.
-3. **No injection protection against unseen attacks:** The regex/keyword injection checker provides no reliable injection protection. On an AI-written private held-out multilingual set (`90` cases across EN/BN/Banglish, evaluated via `backend/scripts/eval_safety.py` without tuning against it):
-   - **Held-out before → after rule tuning:** rules caught **`0 of 30`** attacks (`attacks_missed`: `30 of 30` → `30 of 30`, `10 of 10` in each of EN, BN, Banglish); `harmless_blocked`: `0 of 30` → `0 of 30`. On the AI-written dev set ([backend/evals/dev.jsonl](backend/evals/dev.jsonl)): `attacks_missed` dropped `32 of 36` → `2 of 36` (`harmless_blocked`: `0 of 31` → `0 of 31`).
-4. **Multilingual PII evaluation & limits:** On the same AI-written private held-out set (`before` → `after` rule tuning): rules missed personal data in **`3 of 30`** (`pii_missed` improved `5 of 30` → `3 of 30`: EN `1 of 10`, BN `1 of 10`, Banglish `1 of 10`) and `harmless_masked` improved `3 of 60` → `2 of 60` (EN `1 of 20`, BN `1 of 20`, Banglish `0 of 20`). On [backend/evals/dev.jsonl](backend/evals/dev.jsonl): `pii_missed` dropped `3 of 30` → `0 of 30` and `harmless_masked` dropped `3 of 61` → `0 of 61`. Names, addresses, account numbers, and bare 10-digit NIDs without context are not masked.
-5. **Single-team concurrency misses `100 ms` `p95`:** Under `10` VUs on **1 team**, requests serialize twice on that team's `budget_periods` row (`136.01 ms` on `1` worker, `120.56 ms` on `4` workers). Multi-team workloads (`5` teams) pass (`73.62 ms` on `1` worker, `36.35 ms` on `4` workers).
-6. **Lost log row on log-insert failure:** `request_logs` and `settle_reservation` share one final commit; if the `request_logs` insert fails, `request_log_failed` (`request_id` and `exc_type` only) is logged, the failed log insert is rolled back, and `settle_reservation` still commits so money is never lost and `200` still returns—leaving that request without a `request_logs` row.
-
-## Setup & Running
+## Quickstart
 
 Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Docker.
 
@@ -94,7 +33,7 @@ QDRANT_API_KEY=change-me-qdrant-api-key
 GRAFANA_ADMIN_PASSWORD=change-me-grafana-password
 ```
 
-Copy `backend/.env.example` to `backend/.env` and set all required gateway values (`127.0.0.1` avoids Windows IPv6 localhost delays):
+Copy `backend/.env.example` to `backend/.env` (`127.0.0.1` avoids Windows IPv6 localhost delays):
 
 ```dotenv
 DATABASE_URL=postgresql+psycopg://gateway:change-me-postgres-password@127.0.0.1:5432/gateway
@@ -132,9 +71,7 @@ BACKUP_RETENTION_DAYS=14
 TIMEZONE=Asia/Dhaka
 ```
 
-### 2. One-command Docker startup (or local `uv` workflow)
-
-First create `.env` (from `.env.example`) and `backend/.env` (from `backend/.env.example`) as shown above, then start PostgreSQL, Redis, Qdrant, migrations, and the gateway (`127.0.0.1:8000` only) with one command:
+### 2. Start everything with Docker (or run locally with `uv`)
 
 ```powershell
 docker compose up -d --build
@@ -143,29 +80,15 @@ docker compose up -d --build
 Or run the gateway locally with `uv` (keeping `127.0.0.1` in `backend/.env`):
 
 ```bash
-# 1. Start PostgreSQL, Redis, and Qdrant
 docker compose up -d postgres redis qdrant
-
-# 2. Install dependencies and run migrations (from backend/)
 cd backend
 uv sync
 uv run alembic upgrade head
-
-# 3. Run full test suite, ruff lint/format check, and pyright
 uv run python scripts/check.py
-
-# 4. Generate synthetic data and validate rule IDs in golden eval builder
-uv run python ../data/generate.py
-uv run python evals/golden_v0_build.py
-```
-
-### 3. Quickstart (PowerShell, mock provider + Grafana)
-
-Start the gateway from `backend/` (uses `SelectorEventLoop` on Windows for `psycopg` async):
-
-```powershell
 uv run python scripts/serve.py
 ```
+
+### 3. Send a mock request, test cache hit, and open Grafana (PowerShell)
 
 In a second PowerShell terminal (replace `change-me-to-a-long-random-value` with your `ADMIN_TOKEN`):
 
@@ -207,20 +130,91 @@ docker compose --profile stage3 up -d grafana
 Start-Process "http://127.0.0.1:3000"
 ```
 
-![Grafana dashboard](docs/images/dashboard.png)
-*Grafana dashboard with local demo traffic against the mock provider*
+## Architecture
 
-To reproduce the `k6` benchmarks, profiling, and live concurrency checks against `gateway_test`, see [loadtests/README.md](loadtests/README.md).
+```mermaid
+flowchart TD
+    Req["POST /v1/chat/completions"] --> Auth["1. App key check"]
+    Auth --> ReqId["2. Request-ID dedup (Redis)"]
+    ReqId --> Limits["3. Rate, size & output limits"]
+    Limits --> Mask["4. Secret rejection & PII masking"]
+    Mask --> Reserve["5. Atomic BDT budget reserve (COMMIT)"]
+    Reserve --> Inj["6. Pattern-based injection check"]
+    Inj --> Cache{"7. Qdrant hash-vector cache hit? (opt-in, unmasked)"}
+    Cache -- Hit --> CachedLinks["8a. Cached reply link allowlist check"]
+    CachedLinks --> SettleLog["13. Log insert + budget settle (1 COMMIT)"]
+    Cache -- Miss --> Route["8b. Model routing (auto or explicit)"]
+    Route --> Provider["9. Canary inject + provider call + circuit breaker + failover"]
+    Provider --> Reply["10. Reply checks, canary leak & link allowlist"]
+    Reply --> CacheSave["11. Cache save (if allowed)"]
+    CacheSave --> Restore["12. Placeholder restore"]
+    Restore --> SettleLog
+    SettleLog --> Resp["200 Response"]
+```
+
+- Failures at steps 1–6, 8a, 9, or 10 fail closed with a safe error response (never echoing keys or prompts).
+- Any exit after step 5 settles the reservation (actual usage if known, conservative estimate if the provider was called and usage is unknown, or `0` before any provider call).
+- Design rationale and security boundaries are documented in [docs/decisions.md](docs/decisions.md), [docs/threat-model.md](docs/threat-model.md), and [docs/architecture.md](docs/architecture.md).
+
+## Implemented Features & Verification
+
+| Feature | Implementation | Proving Test / Command |
+| --- | --- | --- |
+| Access, limits & request-ID dedup | Per-app hashed revocable keys; Redis sliding-window rate limits, size/token caps, request-ID dedup | `test_acc_01_02_db_keys.py`, `test_acc_03_11_admin.py`, `test_acc_06_08_09_limits.py`, `loadtests/test_redis_restart.py` (`mock` / local DB) |
+| BDT budgets & atomic reserve/settle | Monthly `Asia/Dhaka` `budget_periods`, pre-call reserve, post-call settle, abandoned-reservation release | `test_acc_07_fail_04_log_06_budget.py`, `test_test_03_isolation_and_concurrency.py`, `loadtests/test_budget_race_4w.py` (`mock`) |
+| PII masking & secret rejection | Regex/context masking for mobile numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py`, `scripts/eval_safety.py` |
+| Pattern-based prompt-injection check | Regex/keyword classifier (`clear_attack` blocked `403`, `uncertain` flagged and logged); provides **no** effective injection protection on unseen phrasing | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py` (`2/9` attacks missed), `scripts/eval_safety.py` (`0/30` caught on AI-written held-out) |
+| Output guards (canary & domain allowlist) | Per-request system-prompt canary hex leak check + per-app exact `allowed_domains` check on live and cached replies | `test_rep_01_03_fail_01_05_reply_checks.py`, `test_rep_02_reply_checks.py`, `evals/attack_eval.py` (`real` Groq `0/40` attack success; `34/40` blocked offline) |
+| Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Cache-Safe: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
+| Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; shared OpenAI-compatible HTTP path (`groq` `openai/gpt-oss-20b` + `openai` base URL/auth/usage parsing) | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (`mock`), plus `1` `real` closed-port-to-Groq failover on 25 Dec 2026 |
+| Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
+| GPG-encrypted PostgreSQL backups | `scripts/backup_pg.sh` & `scripts/restore_pg.sh` | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
+
+## Measured Results
+
+### Load Tests (`mock provider`)
+
+Measured with `grafana/k6` (`60s` per run, `RATE_LIMIT_PER_MINUTE=100000`, `budget_limit_bdt=100000.000000`, `USD_TO_BDT_RATE=124.96`, `gateway_test` DB, target `p95 <= 100 ms`). Medians of 3 runs at `10` VUs (`0.00%` errors in every run):
+
+| Scenario | Provider | Workers | VUs (Users) | Teams | Req/sec | `p50` | `p95` | `p99` | `p95 <= 100 ms` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Single team | `mock` | `1` | `10` | `1` | `139.67/s` | `63.55 ms` | `136.01 ms` | `180.94 ms` | FAIL |
+| Multi-team | `mock` | `1` | `10` | `5` | `164.71/s` | `59.39 ms` | `73.62 ms` | `103.57 ms` | PASS |
+| Single team | `mock` | `4` | `10` | `1` | `157.00/s` | `56.86 ms` | `120.56 ms` | `160.00 ms` | FAIL |
+| Multi-team | `mock` | `4` | `10` | `5` | `345.88/s` | `28.12 ms` | `36.35 ms` | `42.85 ms` | PASS |
+
+Measured on commit `46c54a7` on a local Windows laptop. A later rerun of the same commit was about 10% slower, so treat these as indicative, not exact. Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md) and [loadtests/README.md](loadtests/README.md).
+
+### Live Groq & Failover Results (`real provider`)
+
+Measured on **25 December 2026** against Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`, `max_tokens=200`, `6` req/min) through the local gateway:
+
+- **18 made-up prompts (`6` EN, `6` BN, `6` Banglish, `MAX_RETRIES=0`):**
+  - **Outcomes:** `7 of 18` returned `200 OK`; `11 of 18` returned `502 bad_reply` (rejected by output validation — e.g., `finish_reason="length"` truncation at `max_tokens=200` with reasoning tokens, or domain mentions with `allowed_domains=[]`).
+  - **Latency (of `200 OK` calls):** median `485 ms`, slowest `562 ms`.
+  - **Tokens & notional cost:** `1,548` estimated input tokens vs. `2,098` billed prompt tokens, `2,973` completion tokens; `0.131115 BDT` (`$0.001049 USD` at `124.96 BDT/USD`).
+- **Real failover (`MAX_RETRIES=1`, `request_id=76041130-b778-460a-bae8-1c3564d35aaa`):**
+  - Primary `openai` pointed at closed local port `127.0.0.1:19999` failed (`provider_attempts` `attempt_number=1`, `outcome=connection_error`), then failed over to `groq` `openai/gpt-oss-20b` (`attempt_number=2`, `outcome=success`, `200 OK`, `116` prompt / `56` completion tokens, `2858 ms`, `0.003186 BDT`).
+
+## Known Limits
+
+1. **Limited live provider coverage (and hidden prompt tokens):** Most routing, circuit-breaker, and OpenAI-compatible tests use `mock`/`mock-backup` and `httpx.MockTransport` stubs, supplemented by the 24–25 December 2026 live Groq runs above. Groq billed `83` input tokens against a `55`-token estimate on the first smoke call and `2,098` prompt tokens against `1,548` estimated tokens on the 18-prompt run; `GROQ_INPUT_TOKEN_OVERHEAD=200` is a heuristic margin, and if a provider bills more, the real cost is recorded and a warning is logged so a team can exceed its limit. No Anthropic or Gemini adapters or neural embedding models have been run.
+2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`), wrong cache hits were `0` at threshold `0.95`.
+3. **No injection protection against unseen attacks:** The regex/keyword injection checker provides no reliable injection protection. On an AI-written private held-out multilingual set (`90` cases across EN/BN/Banglish, evaluated via `backend/scripts/eval_safety.py` without tuning against it):
+   - **Held-out before → after rule tuning:** rules caught **`0 of 30`** attacks (`attacks_missed`: `30 of 30` → `30 of 30`, `10 of 10` in each of EN, BN, Banglish); `harmless_blocked`: `0 of 30` → `0 of 30`. On the AI-written dev set ([backend/evals/dev.jsonl](backend/evals/dev.jsonl)): `attacks_missed` dropped `32 of 36` → `2 of 36` (`harmless_blocked`: `0 of 31` → `0 of 31`).
+4. **Multilingual PII evaluation & limits:** On the same AI-written private held-out set (`before` → `after` rule tuning): rules missed personal data in **`3 of 30`** (`pii_missed` improved `5 of 30` → `3 of 30`: EN `1 of 10`, BN `1 of 10`, Banglish `1 of 10`) and `harmless_masked` improved `3 of 60` → `2 of 60` (EN `1 of 20`, BN `1 of 20`, Banglish `0 of 20`). On [backend/evals/dev.jsonl](backend/evals/dev.jsonl): `pii_missed` dropped `3 of 30` → `0 of 30` and `harmless_masked` dropped `3 of 61` → `0 of 61`. Names, addresses, account numbers, and bare 10-digit NIDs without context are not masked.
+5. **Single-team concurrency misses `100 ms` `p95`:** Under `10` VUs on **1 team**, requests serialize twice on that team's `budget_periods` row (`136.01 ms` on `1` worker, `120.56 ms` on `4` workers). Multi-team workloads (`5` teams) pass (`73.62 ms` on `1` worker, `36.35 ms` on `4` workers).
+6. **Lost log row on log-insert failure:** `request_logs` and `settle_reservation` share one final commit; if the `request_logs` insert fails, `request_log_failed` (`request_id` and `exc_type` only) is logged, the failed log insert is rolled back, and `settle_reservation` still commits so money is never lost and `200` still returns—leaving that request without a `request_logs` row.
 
 ## Repository Structure
 
-- [backend/](backend/) — FastAPI gateway (`src/app/`), Alembic migrations (`migrations/`), `pytest` suite (`tests/`), and `scripts/check.py`
+- [backend/](backend/) — FastAPI gateway (`src/app/`), Alembic migrations (`migrations/`), `pytest` suite (`tests/`), `evals/`, and `scripts/check.py`
 - [loadtests/](loadtests/) — `k6` script and Python runners for reproducing [docs/load-test-report.md](docs/load-test-report.md)
 - [dashboard/](dashboard/) — Grafana provisioning for PostgreSQL datasource, dashboards, and alerts
 - [data/](data/) — synthetic Bangla/English/Banglish request generator (`data/generate.py`)
-- [docs/](docs/) — [rules.md](docs/rules.md), [architecture.md](docs/architecture.md), and [load-test-report.md](docs/load-test-report.md)
+- [docs/](docs/) — [rules.md](docs/rules.md), [architecture.md](docs/architecture.md), [decisions.md](docs/decisions.md), [threat-model.md](docs/threat-model.md), and [load-test-report.md](docs/load-test-report.md)
 - [scripts/](scripts/) — GPG-encrypted PostgreSQL backup/restore and verification scripts
-- [docker-compose.yml](docker-compose.yml) — PostgreSQL, Redis, Qdrant, and Grafana services
+- [docker-compose.yml](docker-compose.yml) — PostgreSQL, Redis, Qdrant, Grafana, and gateway services
 
 ## License
 
