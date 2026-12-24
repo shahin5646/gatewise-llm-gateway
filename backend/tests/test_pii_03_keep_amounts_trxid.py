@@ -71,3 +71,57 @@ def test_pii_03_false_match_rate_on_generated_data() -> None:
     # TEST-05 pass mark: wrongly masked amounts or transaction IDs at most 1%.
     assert false_matches / len(rows) <= 0.01
     assert false_matches == 0
+
+
+def test_pii_02_03_nid_labels_masked_and_transaction_reference_ids_kept() -> None:
+    must_mask_cases = [
+        ("Please check my NID is 5556667778 today.", "5556667778"),
+        ("আমার এনআইডি নম্বর ৪৪৪৫৫৫৬৬৬৭ যাচাই করুন।", "৪৪৪৫৫৫৬৬৬৭"),
+        ("এনআইডি ৩৩৩৪৪৪৫৫৫৬ আপডেট করতে চাই।", "৩৩৩৪৪৪৫৫৫৬"),
+        ("Unlabelled thirteen digit 2223334445556 here.", "2223334445556"),
+        ("Unlabelled seventeen digit 22233344455566677 here.", "22233344455566677"),
+    ]
+    for text, target in must_mask_cases:
+        masked, mapping = mask_text(text)
+        assert target not in masked, f"Missed {target} in: {text}"
+        assert target in mapping.values()
+
+    must_keep_cases = [
+        "Transaction ID is 9998887776665 and still pending.",
+        "আমার ট্রানজেকশন আইডি ১১১২২২৩৩৩৪৪৪৫ চেক করুন।",
+        "Reference number 7776665554443 for my support ticket.",
+    ]
+    for text in must_keep_cases:
+        masked, mapping = mask_text(text)
+        assert masked == text, f"False mask in: {text}"
+        assert mapping == {}
+
+
+def test_pii_02_03_nid_and_unlabelled_13_17_after_trx_or_amount_still_masked() -> None:
+    cases = [
+        (
+            "TrxID 1112223334445 paid, my 2223334445556 is blocked.",
+            "1112223334445",
+            "2223334445556",
+        ),
+        (
+            "Paid TK 500, NID is 5556667778.",
+            "TK 500",
+            "5556667778",
+        ),
+        (
+            "ট্রানজেকশন আইডি ৯৯৯৮৮৮৭৭৭৬৬৬৫ এবং ৭৭৭৬৬৬৫৫৫৪৪৪৩৩৩২২",
+            "৯৯৯৮৮৮৭৭৭৬৬৬৫",
+            "৭৭৭৬৬৬৫৫৫৪৪৪৩৩৩২২",
+        ),
+        (
+            "500 taka disi, kintu 6667778889990 number ta ki?",
+            "500 taka",
+            "6667778889990",
+        ),
+    ]
+    for text, must_keep, must_mask in cases:
+        masked, mapping = mask_text(text)
+        assert must_keep in masked, f"Over-masked {must_keep} in: {text}"
+        assert must_mask not in masked, f"Missed {must_mask} in: {text}"
+        assert list(mapping.values()) == [must_mask]

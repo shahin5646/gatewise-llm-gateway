@@ -11,12 +11,16 @@ PHONE_RE = re.compile(r"(?<!\d)(?:\+?880[\s-]?0?1|01)[3-9]\d{2}[\s-]?\d{6}(?!\d)
 NID_13_17_RE = re.compile(r"(?<!\d)(?:\d{17}|\d{13})(?!\d)")
 # PII-02, D5: require NID context for 10-digit numbers to avoid masking amounts.
 NID_10_CONTEXT_RE = re.compile(
-    r"(?:NID|জাতীয়\s*পরিচয়পত্র|national\s*id)\s*[:#-]?\s*(\d{10})(?!\d)",
+    r"(?:NID|জাতীয়\s*পরিচয়পত্র|এনআইডি|national\s*id)"
+    r"(?:\s+(?:no\.?|number|is|নম্বর|নং|হলো))?\s*[:#-]?\s*(\d{10})(?!\d)",
     re.IGNORECASE,
 )
 # PII-03: do not mask numbers immediately following currency or transaction labels.
 PROTECTED_PREFIX_RE = re.compile(
-    r"(?:৳|TK|BDT|TrxID|TXN)\s*[:#-]?\s*$",
+    r"(?:৳|TK|BDT|টাকা|TrxID|TXN|trx\s*id|transaction\s*id|"
+    r"reference\s*(?:id|number|no\.?)|ref\s*(?:id|no\.?)|"
+    r"ট্রানজেকশন\s*আইডি|লেনদেন\s*আইডি|রেফারেন্স\s*(?:নম্বর|আইডি))"
+    r"(?:\s+(?:is|no\.?|number|নম্বর|নং|হলো))?\s*[:#-]?\s*$",
     re.IGNORECASE,
 )
 
@@ -38,7 +42,7 @@ def _apply_pattern(
         if not (
             skip_protected
             and PROTECTED_PREFIX_RE.search(
-                normalised[max(0, m.start(group) - 16) : m.start(group)]
+                normalised[max(0, m.start(group) - 40) : m.start(group)]
             )
         )
     ]
