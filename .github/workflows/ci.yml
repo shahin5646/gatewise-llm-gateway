@@ -27,12 +27,10 @@ jobs:
         ports:
           - 6379:6379
         options: >-
-          --entrypoint redis-server
-          --health-cmd "redis-cli -a ci-redis-password ping"
+          --health-cmd "redis-cli ping"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-        # Pass --requirepass via command isn't supported directly on service; set via env or command below.
       qdrant:
         image: qdrant/qdrant:v1.15.1
         env:
@@ -41,11 +39,7 @@ jobs:
           - 6333:6333
 
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure Redis password
-        run: redis-cli -h 127.0.0.1 -p 6379 CONFIG SET requirepass ci-redis-password
-        continue-on-error: true
+      - uses: actions/checkout@v6
 
       - name: Wait for Qdrant
         run: |
@@ -58,7 +52,7 @@ jobs:
           exit 1
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: "3.12"
           enable-cache: true
@@ -66,6 +60,12 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: uv sync --frozen
+
+      - name: Configure Redis password
+        working-directory: backend
+        run: >-
+          uv run python -c
+          "import redis; redis.Redis(host='127.0.0.1', port=6379).config_set('requirepass', 'ci-redis-password')"
 
       - name: Run checks
         working-directory: backend
