@@ -184,9 +184,10 @@ async def test_test_03_concurrent_requests_restore_only_own_values(
     ) -> MockProviderResult:
         # Yield to interleave concurrent requests in flight.
         await asyncio.sleep(0.02)
+        user_msg = next(m["content"] for m in messages if m["role"] == "user")
         return MockProviderResult(
             model=model,
-            content=f"Echo: {messages[0]['content']}",
+            content=f"Echo: {user_msg}",
             prompt_tokens=4,
             completion_tokens=4,
         )

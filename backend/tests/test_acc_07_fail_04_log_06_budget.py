@@ -39,6 +39,7 @@ from app.main import create_app
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
 from app.providers import adapter as provider_adapter
 from app.providers.mock import MockProviderResult
+from app.replies import inject_canary_system_message
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 
@@ -232,7 +233,9 @@ async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend() -> None:
     fake_rate = Decimal("100.00")
     # Input "hi" has est_input_tokens = 2 + 4 = 6; max_output_tokens = 100.
     # Budget allows at most 5 parallel reservations, never 6+.
-    est_input = estimate_input_tokens([{"role": "user", "content": "hi"}])
+    est_input = estimate_input_tokens(
+        inject_canary_system_message([{"role": "user", "content": "hi"}], "0" * 16)
+    )
     estimate_per_req = compute_cost_bdt(est_input, 100, fake_rate)
     budget_limit = estimate_per_req * 5
 
@@ -482,7 +485,9 @@ async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend_with_retry()
     test_url = _ensure_test_db()
     admin_token = "test-admin-secret-value"
     fake_rate = Decimal("100.00")
-    est_input = estimate_input_tokens([{"role": "user", "content": "hi"}])
+    est_input = estimate_input_tokens(
+        inject_canary_system_message([{"role": "user", "content": "hi"}], "0" * 16)
+    )
     estimate_per_req = compute_cost_bdt(est_input, 100, fake_rate)
     budget_limit = estimate_per_req * 5
 

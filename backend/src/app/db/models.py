@@ -47,6 +47,10 @@ class App(Base):
         ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
+    # REP-03: exact allowed hostnames for links in replies (empty = none allowed).
+    allowed_domains: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

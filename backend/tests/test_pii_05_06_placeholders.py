@@ -99,9 +99,10 @@ async def test_pii_05_06_pipeline_masks_before_provider_and_restores(
         model: str, messages: list[dict[str, str]]
     ) -> MockProviderResult:
         seen_messages.extend(messages)
+        user_msg = next(m["content"] for m in messages if m["role"] == "user")
         return MockProviderResult(
             model="mock-model",
-            content=f"Echo: {messages[0]['content']}",
+            content=f"Echo: {user_msg}",
             prompt_tokens=3,
             completion_tokens=3,
         )
@@ -121,8 +122,8 @@ async def test_pii_05_06_pipeline_masks_before_provider_and_restores(
         session=AsyncMock(add=MagicMock()),
     )
 
-    assert len(seen_messages) == 1
-    assert "01300000001" not in seen_messages[0]["content"]
-    assert "[PHONE_1]" in seen_messages[0]["content"]
-    assert "<<PHONE_" in seen_messages[0]["content"]
+    user_seen = next(m for m in seen_messages if m["role"] == "user")
+    assert "01300000001" not in user_seen["content"]
+    assert "[PHONE_1]" in user_seen["content"]
+    assert "<<PHONE_" in user_seen["content"]
     assert resp.choices[0].message.content == f"Echo: {request_text}"

@@ -131,7 +131,7 @@ async def test_fail_07_two_instances_share_limits_budgets_and_survive_stop(
                     "/admin/teams",
                     json={
                         "name": f"mi-bgt-{tag}",
-                        "budget_limit_bdt": "0.003000",
+                        "budget_limit_bdt": "0.013000",
                         "allowed_providers": ["mock"],
                         "allowed_models": ["mock-model"],
                     },

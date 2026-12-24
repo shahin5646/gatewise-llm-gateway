@@ -170,7 +170,7 @@ flowchart TD
   *Why: apps should not treat them as complete answers.*
 - [ ] **REP-02** Before restoring values, mask new personal data in replies and reject unknown or broken placeholders. #stage1
   *Why: a model can produce data or break a placeholder.*
-- [ ] **REP-03** Treat every reply as untrusted text. #stage1
+- [ ] **REP-03** Treat every reply as untrusted text, reject replies leaking the per-request system-prompt canary hex (even with spaces or dashes), and reject replies (including cached replies) containing any link, IP, or bare domain outside the app's exact `allowed_domains` list (default empty). #stage1
   *Why: it can contain false claims, unsafe links or scripts.*
 
 ---

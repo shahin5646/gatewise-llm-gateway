@@ -14,6 +14,7 @@ from app.db.models import ApiKey, App, Team
 from app.errors import GatewayError
 from app.pipeline import ChatCompletionRequest, ChatMessage, run_chat_pipeline
 from app.providers.adapter import get_model_prices
+from app.replies import inject_canary_system_message
 from app.routing import route_model
 
 
@@ -137,7 +138,9 @@ async def test_acc_07_reserves_max_allowed_model_and_settles_actual(
     assert resp.model == "mock-model"
     strong_in, strong_out = get_model_prices("mock-strong")
     cheap_in, cheap_out = get_model_prices("mock-model")
-    est_in = estimate_input_tokens([{"role": "user", "content": "Fee?"}])
+    est_in = estimate_input_tokens(
+        inject_canary_system_message([{"role": "user", "content": "Fee?"}], "0" * 16)
+    )
     expected_reserve = (
         compute_cost_bdt(
             est_in,

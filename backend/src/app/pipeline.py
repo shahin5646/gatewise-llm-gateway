@@ -49,7 +49,12 @@ from app.providers.adapter import (
     resolve_provider_spec,
 )
 from app.providers.mock import MockProviderResult
-from app.replies import validate_reply
+from app.replies import (
+    generate_canary_hex,
+    inject_canary_system_message,
+    validate_allowed_links,
+    validate_reply,
+)
 from app.request_log import record_request_log
 from app.routing import route_model
 
@@ -213,7 +218,9 @@ async def run_chat_pipeline(
             # 5. Budget reservation (ACC-07, FAIL-04, LOG-05)
             if settings.usd_to_bdt_rate is None or settings.usd_to_bdt_rate <= 0:
                 raise GatewayError(status_code=503, code="check_unavailable")
-            est_input_tokens = estimate_input_tokens(masked_messages)
+            est_input_tokens = estimate_input_tokens(
+                inject_canary_system_message(masked_messages, "0" * 16)
+            )
             # ACC-07, RTE-04: reserve worst-case allowed model across all attempts.
             max_in_usd, max_out_usd = max_allowed_model_prices(auth.team, settings)
             reservation_input_tokens = effective_reservation_input_tokens(
@@ -290,6 +297,10 @@ async def run_chat_pipeline(
                     finally:
                         await qdrant_client.close()
                     if cached is not None:
+                        validate_allowed_links(
+                            cached.content,
+                            getattr(auth.app, "allowed_domains", None) or (),
+                        )
                         cache_status = "hit"
                         used_model = cached.model
                         cost_bdt = Decimal("0")
@@ -327,10 +338,14 @@ async def run_chat_pipeline(
                 # 9. Provider call (RTE-01, RTE-04, RTE-06)
                 spec = resolve_provider_spec(routed_model, auth.team)
                 used_model = spec.pinned_model
+                canary_hex = generate_canary_hex()
+                provider_messages = inject_canary_system_message(
+                    masked_messages, canary_hex
+                )
                 provider_called = True
                 provider_call = await call_provider(
                     routed_model,
-                    masked_messages,
+                    provider_messages,
                     auth.team,
                     settings,
                     attempts_out=attempts,
@@ -347,7 +362,11 @@ async def run_chat_pipeline(
 
                 # 10. Reply checks (REP-01, REP-02, REP-03, FAIL-01)
                 checked_content = validate_reply(
-                    result, mapping, require_json=require_json
+                    result,
+                    mapping,
+                    require_json=require_json,
+                    canary_hex=canary_hex,
+                    allowed_domains=getattr(auth.app, "allowed_domains", None) or (),
                 )
 
                 # 11. Cache save (CAC-01..CAC-07, FAIL-02)

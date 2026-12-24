@@ -49,12 +49,14 @@ class TeamResponse(BaseModel):
 class CreateAppRequest(BaseModel):
     team_id: uuid.UUID
     name: str = Field(min_length=1, max_length=120)
+    allowed_domains: list[str] = Field(default_factory=list)
 
 
 class AppResponse(BaseModel):
     id: uuid.UUID
     team_id: uuid.UUID
     name: str
+    allowed_domains: list[str]
     created_at: datetime
 
 
@@ -165,6 +167,30 @@ async def update_team_budget(
     )
 
 
+def _validate_allowed_domains(domains: list[str]) -> list[str]:
+    """Normalize and validate exact hostnames for per-app link allowlists."""
+    cleaned: list[str] = []
+    for raw in domains:
+        host = raw.strip().rstrip(".").lower()
+        if (
+            not host
+            or "://" in host
+            or "/" in host
+            or "@" in host
+            or ":" in host
+            or any(ch.isspace() for ch in host)
+            or "." not in host
+        ):
+            raise GatewayError(status_code=400, code="invalid_request")
+        try:
+            ascii_host = host.encode("idna").decode("ascii").lower()
+        except UnicodeError:
+            raise GatewayError(status_code=400, code="invalid_request") from None
+        if ascii_host not in cleaned:
+            cleaned.append(ascii_host)
+    return cleaned
+
+
 @admin_router.post("/apps", response_model=AppResponse, status_code=201)
 async def create_app_record(
     payload: CreateAppRequest,
@@ -175,7 +201,12 @@ async def create_app_record(
     if team is None:
         raise GatewayError(status_code=404, code="not_found")
 
-    app_record = App(team_id=payload.team_id, name=payload.name)
+    allowed_domains = _validate_allowed_domains(payload.allowed_domains)
+    app_record = App(
+        team_id=payload.team_id,
+        name=payload.name,
+        allowed_domains=allowed_domains,
+    )
     session.add(app_record)
     try:
         await session.commit()
@@ -187,6 +218,7 @@ async def create_app_record(
         id=app_record.id,
         team_id=app_record.team_id,
         name=app_record.name,
+        allowed_domains=list(app_record.allowed_domains or []),
         created_at=app_record.created_at,
     )
 

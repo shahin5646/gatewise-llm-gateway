@@ -24,6 +24,7 @@ from app.providers.adapter import (
     validate_provider_url,
 )
 from app.providers.mock import MockProviderResult
+from app.replies import inject_canary_system_message
 
 
 def _dummy_team(
@@ -333,7 +334,9 @@ async def test_acc_07_rte_04_budget_reservation_includes_all_attempts(
     )
 
     expected_single = compute_cost_bdt(
-        estimate_input_tokens([{"role": "user", "content": "Hi"}]),
+        estimate_input_tokens(
+            inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+        ),
         100,
         rate,
     )
@@ -546,7 +549,9 @@ async def test_acc_07_rte_04_unknown_usage_read_timeout_vs_connect_error_settlem
     )
     backup_cost = compute_cost_bdt(10, 5, rate)
     est_single = compute_cost_bdt(
-        estimate_input_tokens([{"role": "user", "content": "Hi"}]),
+        estimate_input_tokens(
+            inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+        ),
         100,
         rate,
     )
@@ -751,7 +756,9 @@ async def test_acc_07_rte_04_unknown_usage_charged_when_backup_reply_rejected_50
     )
     backup_cost = compute_cost_bdt(10, 5, rate)
     est_single = compute_cost_bdt(
-        estimate_input_tokens([{"role": "user", "content": "Hi"}]),
+        estimate_input_tokens(
+            inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+        ),
         100,
         rate,
     )
@@ -968,7 +975,9 @@ async def test_rte_04_trickle_primary_cancels_and_backup_succeeds(
     )
     backup_cost = compute_cost_bdt(10, 5, rate)
     est_single = compute_cost_bdt(
-        estimate_input_tokens([{"role": "user", "content": "Hi"}]),
+        estimate_input_tokens(
+            inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+        ),
         100,
         rate,
     )
@@ -1094,13 +1103,15 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
     url_1, auth_1, body_1 = seen_requests[0]
     assert url_1 == "https://api.groq.com/openai/v1/chat/completions"
     assert auth_1 == "Bearer gsk_test_secret_123"
-    assert body_1 == {
-        "model": "openai/gpt-oss-20b",
-        "messages": [{"role": "user", "content": "Hi"}],
-        "max_completion_tokens": 500,
-        "reasoning_effort": "low",
-    }
-    est_in = estimate_input_tokens([{"role": "user", "content": "Hi"}])
+    assert body_1["model"] == "openai/gpt-oss-20b"
+    assert body_1["max_completion_tokens"] == 500
+    assert body_1["reasoning_effort"] == "low"
+    assert isinstance(body_1["messages"], list)
+    assert body_1["messages"][0]["role"] == "system"
+    assert body_1["messages"][1] == {"role": "user", "content": "Hi"}
+    est_in = estimate_input_tokens(
+        inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+    )
     expected_res_500 = compute_cost_bdt(
         est_in + 200,
         500,
@@ -1235,7 +1246,9 @@ async def test_rte_03_groq_empty_reply_and_missing_usage_conservative_billing(
         settings=settings,
         session=AsyncMock(add=MagicMock()),
     )
-    est_in = estimate_input_tokens([{"role": "user", "content": "Hi"}])
+    est_in = estimate_input_tokens(
+        inject_canary_system_message([{"role": "user", "content": "Hi"}], "0" * 16)
+    )
     assert resp.usage.prompt_tokens == est_in
     assert resp.usage.completion_tokens == 200
     assert settled[-1] == compute_cost_bdt(
