@@ -42,6 +42,7 @@ from app.masking import mask_messages, reject_secrets, restore_placeholders
 from app.providers.adapter import (
     AttemptRecord,
     call_provider,
+    effective_reservation_input_tokens,
     effective_reservation_output_tokens,
     get_model_prices,
     max_allowed_model_prices,
@@ -215,12 +216,15 @@ async def run_chat_pipeline(
             est_input_tokens = estimate_input_tokens(masked_messages)
             # ACC-07, RTE-04: reserve worst-case allowed model across all attempts.
             max_in_usd, max_out_usd = max_allowed_model_prices(auth.team, settings)
+            reservation_input_tokens = effective_reservation_input_tokens(
+                payload.model, auth.team, est_input_tokens, settings
+            )
             reservation_max_tokens = effective_reservation_output_tokens(
                 payload.model, auth.team, effective_max_tokens, settings
             )
             max_attempts = 1 + max(0, settings.max_retries)
             single_attempt_bdt = compute_cost_bdt(
-                est_input_tokens,
+                reservation_input_tokens,
                 reservation_max_tokens,
                 settings.usd_to_bdt_rate,
                 input_usd_per_1m=max_in_usd,
@@ -450,6 +454,17 @@ async def run_chat_pipeline(
                 attempts,
             )
             cost_bdt = billed_bdt
+            if (
+                isinstance(reservation.reserved_bdt, Decimal)
+                and cost_bdt > reservation.reserved_bdt
+            ):
+                logger.warning(
+                    "billed_exceeded_reservation request_id=%s "
+                    "billed_bdt=%s reserved_bdt=%s",
+                    request_id,
+                    cost_bdt,
+                    reservation.reserved_bdt,
+                )
             pending_settlement = (reservation, billed_bdt)
             succeeded_key = (api_key_id, request_id)
         except Exception:

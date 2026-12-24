@@ -2,7 +2,7 @@
 
 Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fintech created for this project. All company details, customer scenarios, and test data in this repository are made up.
 
-> **Test scope:** All end-to-end tests and load benchmarks in this repository were measured against the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs, not live external LLM APIs. No cost savings or answer quality claims are made from mock runs.
+> **Test scope:** Automated end-to-end tests and load benchmarks in this repository were measured against the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs. One live Groq call (`openai/gpt-oss-20b`) succeeded on 24 December 2026 (`200 OK`, `83` input / `134` output tokens, `531 ms`); one call does not prove failover or answer quality. No cost savings or answer quality claims are made.
 
 ## Implemented Features & Verification
 
@@ -13,7 +13,7 @@ Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fi
 | PII masking & secret rejection | Regex/context masking for mobile numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py` (template data from `data/generate.py`) |
 | Pattern-based prompt-injection check | Regex/keyword classifier (`clear_attack` blocked `400`, `uncertain` flagged and logged) | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py` (`2/9` attacks missed, `0/6` benign false-blocked) |
 | Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Cache-Safe: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
-| Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; shared OpenAI-compatible HTTP path (`groq` `openai/gpt-oss-20b` + `openai` base URL/auth/usage parsing) | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (mock provider and `httpx.MockTransport` mocks only; no live call yet) |
+| Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; shared OpenAI-compatible HTTP path (`groq` `openai/gpt-oss-20b` + `openai` base URL/auth/usage parsing) | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (mock provider and `httpx.MockTransport` stubs; 1 live Groq `openai/gpt-oss-20b` call succeeded on 24 December 2026) |
 | Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
 | GPG-encrypted PostgreSQL backups | `scripts/backup_pg.sh` & `scripts/restore_pg.sh` | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
 
@@ -58,7 +58,7 @@ Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods`
 
 ## Known Limits
 
-1. **Tested with mocks only — no live external LLM call yet:** Routing, failover, circuit breakers, and the Groq (`openai/gpt-oss-20b`) OpenAI-compatible HTTP path were only tested against the `mock`/`mock-backup` provider and `httpx.MockTransport` stubs. No live API calls (including Groq) or neural embedding models have been run yet, and no Anthropic or Gemini adapters exist.
+1. **Limited live provider coverage (and hidden prompt tokens):** Routing, failover, circuit breakers, and the Groq (`openai/gpt-oss-20b`) HTTP path were tested against `mock`/`mock-backup` and `httpx.MockTransport` stubs, plus **one** live Groq call (`openai/gpt-oss-20b`) that succeeded on 24 December 2026. One live call does not prove failover or quality. In that live call, Groq billed `83` input tokens against a `55`-token estimate because of hidden prompt/template tokens, which led to adding configurable per-provider input token overhead (`GROQ_INPUT_TOKEN_OVERHEAD=200`) to budget reservations. The input overhead is a margin based on one live call. If a provider bills more, the real cost is recorded and a warning is logged, so a team can exceed its limit. No Anthropic or Gemini adapters or neural embedding models have been run.
 2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`), wrong cache hits were `0` at threshold `0.95`.
 3. **Pattern-based injection checks miss attacks:** The injection checker is rule/regex-based and will miss paraphrased or obfuscated attacks. In `test_inj_02_report_missed_attacks_and_false_blocks`, `2` of `9` attack cases were missed (paraphrased instruction-extraction and Base64-encoded instructions) and `0` of `6` benign cases were wrongly blocked.
 4. **Template-based PII evaluation:** Masking accuracy and multilingual checks are measured against synthetic template data generated by [data/generate.py](data/generate.py). Names, addresses, account numbers, and bare 10-digit NIDs without context are not masked.
@@ -90,9 +90,11 @@ QDRANT_API_KEY=change-me-qdrant-api-key
 ADMIN_TOKEN=change-me-to-a-long-random-value
 OPENAI_API_KEY=
 OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_INPUT_TOKEN_OVERHEAD=0
 GROQ_API_KEY=
 GROQ_BASE_URL=https://api.groq.com/openai/v1
 GROQ_MAX_OUTPUT_TOKENS=500
+GROQ_INPUT_TOKEN_OVERHEAD=200
 # Notional price; see Groq pricing page (https://groq.com/pricing)
 GROQ_INPUT_USD_PER_1M=0.075
 GROQ_OUTPUT_USD_PER_1M=0.30

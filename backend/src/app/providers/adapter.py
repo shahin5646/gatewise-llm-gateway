@@ -233,6 +233,41 @@ def effective_reservation_output_tokens(
     return requested_max_tokens
 
 
+def input_token_overhead_for_provider(provider: str, settings: Settings) -> int:
+    """Return configured hidden-prompt-token overhead for a provider."""
+    if provider == "groq":
+        return settings.groq_input_token_overhead
+    if provider == "openai":
+        return settings.openai_input_token_overhead
+    return 0
+
+
+def effective_reservation_input_tokens(
+    requested_model: str,
+    team: Team,
+    base_input_tokens: int,
+    settings: Settings,
+) -> int:
+    """Add worst-case provider input overhead to budget reservation."""
+    if requested_model != "auto":
+        spec = PINNED_MODELS.get(requested_model)
+        if spec is not None:
+            return base_input_tokens + input_token_overhead_for_provider(
+                spec.provider, settings
+            )
+        return base_input_tokens
+    max_overhead = max(
+        (
+            input_token_overhead_for_provider(PINNED_MODELS[m].provider, settings)
+            for m in team.allowed_models
+            if m in PINNED_MODELS
+            and PINNED_MODELS[m].provider in team.allowed_providers
+        ),
+        default=0,
+    )
+    return base_input_tokens + max_overhead
+
+
 def resolve_provider_candidates(
     requested_model: str,
     team: Team,

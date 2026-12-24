@@ -17,9 +17,11 @@ class Settings(BaseSettings):
     # ACC-03: provider keys come from environment variables, never hardcoded.
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
+    openai_input_token_overhead: int = 0
     groq_api_key: str = ""
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_max_output_tokens: int = 500
+    groq_input_token_overhead: int = 200
     # Notional price; see Groq pricing page (https://groq.com/pricing).
     groq_input_usd_per_1m: Decimal = Decimal("0.075")
     groq_output_usd_per_1m: Decimal = Decimal("0.30")
@@ -58,6 +60,8 @@ class Settings(BaseSettings):
         "max_request_bytes",
         "max_output_tokens",
         "groq_max_output_tokens",
+        "groq_input_token_overhead",
+        "openai_input_token_overhead",
         "rate_limit_per_minute",
         "max_retries",
         "circuit_breaker_failure_threshold",
@@ -76,6 +80,8 @@ class Settings(BaseSettings):
                 "max_request_bytes": 65536,
                 "max_output_tokens": 1024,
                 "groq_max_output_tokens": 500,
+                "groq_input_token_overhead": 200,
+                "openai_input_token_overhead": 0,
                 "rate_limit_per_minute": 60,
                 "max_retries": 1,
                 "circuit_breaker_failure_threshold": 3,
@@ -152,6 +158,13 @@ class Settings(BaseSettings):
     def _validate_groq_max_output_tokens(cls, value: int) -> int:
         if value < 1:
             raise ValueError("GROQ_MAX_OUTPUT_TOKENS must be at least 1")
+        return value
+
+    @field_validator("groq_input_token_overhead", "openai_input_token_overhead")
+    @classmethod
+    def _validate_input_token_overhead(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("Provider input token overhead must be at least 0")
         return value
 
     @field_validator("groq_base_url", mode="before")

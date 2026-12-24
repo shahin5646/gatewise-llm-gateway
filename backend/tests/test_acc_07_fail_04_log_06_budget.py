@@ -568,3 +568,141 @@ async def test_acc_07_fail_04_50_parallel_requests_cannot_overspend_with_retry()
                 session.commit()
     finally:
         engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_acc_07_hidden_prompt_tokens_cannot_exceed_budget_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    test_url = _ensure_test_db()
+    rate = Decimal("100.00")
+    budget_limit = Decimal("0.000600")
+    team_id = uuid.uuid4()
+    app_id = uuid.uuid4()
+    key_id = uuid.uuid4()
+
+    sync_engine = create_engine(test_url)
+    try:
+        with Session(sync_engine) as sync_session:
+            sync_session.add(
+                Team(
+                    id=team_id,
+                    name=f"groq-limit-{team_id.hex[:8]}",
+                    budget_limit_bdt=budget_limit,
+                    allowed_providers=["groq"],
+                    allowed_models=["openai/gpt-oss-20b"],
+                )
+            )
+            sync_session.flush()
+            sync_session.add(App(id=app_id, team_id=team_id, name="a"))
+            sync_session.flush()
+            sync_session.add(ApiKey(id=key_id, app_id=app_id, key_hash=key_id.hex))
+            sync_session.commit()
+    finally:
+        sync_engine.dispose()
+
+    async_engine = create_async_engine(test_url)
+    session_factory = async_sessionmaker(async_engine, expire_on_commit=False)
+    try:
+        async with session_factory() as async_session:
+            team_obj = await async_session.get(Team, team_id)
+            app_obj = await async_session.get(App, app_id)
+            key_obj = await async_session.get(ApiKey, key_id)
+            assert team_obj is not None and app_obj is not None and key_obj is not None
+            dummy_auth = AuthenticatedApp(team=team_obj, app=app_obj, api_key=key_obj)
+
+            monkeypatch.setattr(
+                pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+            )
+            monkeypatch.setattr(
+                pipeline, "acquire_request_id", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "enforce_rate_limit", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+            )
+            monkeypatch.setattr(
+                pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+            )
+
+            orig_call_provider = provider_adapter.call_provider
+
+            def _groq_more_input_tokens(_request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {"message": {"content": "ok"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 155, "completion_tokens": 1},
+                    },
+                )
+
+            async def _call_with_transport(
+                requested_model: str,
+                messages: list[dict[str, str]],
+                t: Team,
+                settings: Settings,
+                **kwargs: object,
+            ) -> provider_adapter.ProviderCallResult:
+                return await orig_call_provider(
+                    requested_model,
+                    messages,
+                    t,
+                    settings,
+                    transport=httpx.MockTransport(_groq_more_input_tokens),
+                    attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+                    allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+                    max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+                )
+
+            monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
+
+            try:
+                await run_chat_pipeline(
+                    auth_header="Bearer gw_dummy",
+                    payload=ChatCompletionRequest(
+                        model="openai/gpt-oss-20b",
+                        messages=[
+                            ChatMessage(
+                                role="user",
+                                content=(
+                                    "What is the standard send-money fee "
+                                    "in Kolpona Pay?"
+                                ),
+                            )
+                        ],
+                        max_tokens=1,
+                    ),
+                    request_id=str(uuid.uuid4()),
+                    body_bytes=64,
+                    settings=Settings(
+                        database_url=test_url,
+                        usd_to_bdt_rate=rate,
+                        groq_api_key="gsk_test_key",
+                        max_retries=0,
+                    ),
+                    session=async_session,
+                )
+            except GatewayError as exc:
+                assert exc.status_code == 402
+
+        sync_check = create_engine(test_url)
+        try:
+            with Session(sync_check) as s:
+                period = s.scalar(
+                    select(BudgetPeriod).where(BudgetPeriod.team_id == team_id)
+                )
+                if period is not None:
+                    assert period.spent_bdt <= budget_limit
+                team_row = s.get(Team, team_id)
+                if team_row is not None:
+                    s.delete(team_row)
+                    s.commit()
+        finally:
+            sync_check.dispose()
+    finally:
+        await async_engine.dispose()

@@ -1102,7 +1102,7 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
     }
     est_in = estimate_input_tokens([{"role": "user", "content": "Hi"}])
     expected_res_500 = compute_cost_bdt(
-        est_in,
+        est_in + 200,
         500,
         rate,
         input_usd_per_1m=Decimal("0.075"),
@@ -1125,7 +1125,7 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
     )
     assert seen_requests[1][2]["max_completion_tokens"] == 120
     expected_res_120 = compute_cost_bdt(
-        est_in,
+        est_in + 200,
         120,
         rate,
         input_usd_per_1m=Decimal("0.075"),
@@ -1911,3 +1911,104 @@ async def test_acc_07_success_recording_failure_and_unexpected_error_after_free_
         )
     assert settled[-1] == reserved[-1]
     assert settled[-1] > Decimal("0")
+
+
+@pytest.mark.anyio
+async def test_acc_07_logs_warning_and_records_real_usage_when_billed_exceeds_reserved(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    rate = Decimal("100.00")
+    team = Team(
+        id=uuid.uuid4(),
+        name="groq-team",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=team,
+        app=App(id=uuid.uuid4(), team_id=team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    orig_call_provider = provider_adapter.call_provider
+
+    def _heavy_input_tokens(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 1},
+            },
+        )
+
+    async def _call_with_transport(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        t: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            t,
+            settings,
+            transport=httpx.MockTransport(_heavy_input_tokens),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
+    with caplog.at_level("WARNING"):
+        resp = await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="openai/gpt-oss-20b",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=1,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(
+                usd_to_bdt_rate=rate,
+                groq_api_key="gsk_test_key",
+                groq_input_token_overhead=200,
+                max_retries=0,
+            ),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert resp.usage.prompt_tokens == 500
+    assert settled[-1] == compute_cost_bdt(
+        500,
+        1,
+        rate,
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+    )
+    assert "billed_exceeded_reservation" in caplog.text
