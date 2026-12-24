@@ -173,6 +173,9 @@ docker compose --profile stage3 up -d grafana
 Start-Process "http://127.0.0.1:3000"
 ```
 
+![Grafana dashboard](docs/images/dashboard.png)
+*Grafana dashboard with local demo traffic against the mock provider*
+
 To reproduce the `k6` benchmarks, profiling, and live concurrency checks against `gateway_test`, see [loadtests/README.md](loadtests/README.md).
 
 ## Repository Structure
