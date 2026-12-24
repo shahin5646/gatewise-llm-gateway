@@ -9,6 +9,7 @@ import httpx
 from pydantic import BaseModel
 from redis.asyncio import Redis
 
+from app.budget.service import estimate_input_tokens
 from app.config import Settings
 from app.db.models import Team
 from app.errors import GatewayError
@@ -20,7 +21,7 @@ from app.providers.circuit_breaker import (
 from app.providers.mock import MockProviderResult, call_mock_provider
 
 KNOWN_PROVIDERS: frozenset[str] = frozenset(
-    {"mock", "mock-backup", "openai", "anthropic", "gemini", "local"}
+    {"mock", "mock-backup", "groq", "openai", "anthropic", "gemini", "local"}
 )
 
 _LOCAL_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -34,6 +35,7 @@ class ProviderSpec(BaseModel):
     endpoint_url: str = ""
     input_usd_per_1m: Decimal = Decimal("1.00")
     output_usd_per_1m: Decimal = Decimal("2.00")
+    reasoning_effort: str | None = None
 
 
 # RTE-06: pin exact model versions rather than floating aliases.
@@ -59,6 +61,15 @@ PINNED_MODELS: dict[str, ProviderSpec] = {
         endpoint_url="",
         input_usd_per_1m=Decimal("1.00"),
         output_usd_per_1m=Decimal("2.00"),
+    ),
+    "openai/gpt-oss-20b": ProviderSpec(
+        provider="groq",
+        pinned_model="openai/gpt-oss-20b",
+        endpoint_url="",
+        # Notional price; see Groq pricing page (https://groq.com/pricing).
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+        reasoning_effort="low",
     ),
 }
 
@@ -138,26 +149,88 @@ def resolve_provider_spec(requested_model: str, team: Team) -> ProviderSpec:
     return spec
 
 
-def get_model_prices(model_name: str) -> tuple[Decimal, Decimal]:
+def _spec_with_config(spec: ProviderSpec, settings: Settings | None) -> ProviderSpec:
+    """Attach config-driven endpoint URL and notional pricing to a spec."""
+    if settings is None:
+        return spec
+    endpoint_url = spec.endpoint_url
+    if not endpoint_url:
+        if spec.provider == "groq" and settings.groq_base_url:
+            endpoint_url = f"{settings.groq_base_url.rstrip('/')}/chat/completions"
+        elif spec.provider == "openai" and settings.openai_base_url:
+            endpoint_url = f"{settings.openai_base_url.rstrip('/')}/chat/completions"
+    if spec.provider == "groq":
+        return spec.model_copy(
+            update={
+                "endpoint_url": endpoint_url,
+                "input_usd_per_1m": settings.groq_input_usd_per_1m,
+                "output_usd_per_1m": settings.groq_output_usd_per_1m,
+            }
+        )
+    if endpoint_url != spec.endpoint_url:
+        return spec.model_copy(update={"endpoint_url": endpoint_url})
+    return spec
+
+
+def get_model_prices(
+    model_name: str, settings: Settings | None = None
+) -> tuple[Decimal, Decimal]:
     """Return (input_usd_per_1m, output_usd_per_1m) for a pinned model."""
     spec = PINNED_MODELS.get(model_name)
     if spec is None:
         return Decimal("1.00"), Decimal("2.00")
-    return spec.input_usd_per_1m, spec.output_usd_per_1m
+    configured = _spec_with_config(spec, settings)
+    return configured.input_usd_per_1m, configured.output_usd_per_1m
 
 
-def max_allowed_model_prices(team: Team) -> tuple[Decimal, Decimal]:
+def max_allowed_model_prices(
+    team: Team, settings: Settings | None = None
+) -> tuple[Decimal, Decimal]:
     """Return max (input, output) USD/1M prices across team's allowed models."""
     max_in = Decimal("0")
     max_out = Decimal("0")
     for model_name in team.allowed_models:
         spec = PINNED_MODELS.get(model_name)
         if spec is not None and spec.provider in team.allowed_providers:
-            max_in = max(max_in, spec.input_usd_per_1m)
-            max_out = max(max_out, spec.output_usd_per_1m)
+            configured = _spec_with_config(spec, settings)
+            max_in = max(max_in, configured.input_usd_per_1m)
+            max_out = max(max_out, configured.output_usd_per_1m)
     if max_in == 0 and max_out == 0:
         return Decimal("1.00"), Decimal("2.00")
     return max_in, max_out
+
+
+def effective_output_tokens_for_spec(
+    spec: ProviderSpec, requested_max_tokens: int, settings: Settings
+) -> int:
+    """Return the provider-capped output token limit for one spec."""
+    if spec.provider == "groq":
+        return min(requested_max_tokens, settings.groq_max_output_tokens)
+    return requested_max_tokens
+
+
+def effective_reservation_output_tokens(
+    requested_model: str,
+    team: Team,
+    requested_max_tokens: int,
+    settings: Settings,
+) -> int:
+    """Return worst-case output token cap for budget reservation."""
+    if requested_model != "auto":
+        spec = PINNED_MODELS.get(requested_model)
+        if spec is not None:
+            return effective_output_tokens_for_spec(
+                spec, requested_max_tokens, settings
+            )
+        return requested_max_tokens
+    allowed_specs = [
+        PINNED_MODELS[m]
+        for m in team.allowed_models
+        if m in PINNED_MODELS and PINNED_MODELS[m].provider in team.allowed_providers
+    ]
+    if allowed_specs and all(s.provider == "groq" for s in allowed_specs):
+        return min(requested_max_tokens, settings.groq_max_output_tokens)
+    return requested_max_tokens
 
 
 def resolve_provider_candidates(
@@ -187,6 +260,20 @@ def _is_retryable_status(status_code: int) -> bool:
     return status_code == 429 or 500 <= status_code < 600
 
 
+def _provider_api_key(provider: str, settings: Settings) -> str:
+    if provider == "groq":
+        return settings.groq_api_key
+    if provider == "openai":
+        return settings.openai_api_key
+    return ""
+
+
+def _parse_non_negative_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
 async def _execute_http_attempt(
     client: httpx.AsyncClient,
     spec: ProviderSpec,
@@ -194,12 +281,29 @@ async def _execute_http_attempt(
     attempt_num: int,
     *,
     timeout_seconds: float,
+    max_tokens: int | None = None,
+    api_key: str = "",
+    default_completion_tokens: int = 1024,
 ) -> tuple[MockProviderResult | None, AttemptRecord, bool]:
-    """Run one HTTP attempt. Returns (result, record, should_retry)."""
+    """Run one OpenAI-compatible HTTP attempt.
+
+    Returns (result, record, should_retry).
+    """
+    payload: dict[str, object] = {
+        "model": spec.pinned_model,
+        "messages": messages,
+    }
+    if max_tokens is not None:
+        payload["max_completion_tokens"] = max_tokens
+    if spec.reasoning_effort is not None:
+        payload["reasoning_effort"] = spec.reasoning_effort
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
     try:
         response = await client.post(
             spec.endpoint_url,
-            json={"model": spec.pinned_model, "messages": messages},
+            json=payload,
+            headers=headers,
             timeout=timeout_seconds,
         )
     except (httpx.ConnectTimeout, httpx.PoolTimeout):
@@ -252,13 +356,65 @@ async def _execute_http_attempt(
         )
 
     if response.status_code == 200:
-        data = response.json()
+        try:
+            data = response.json()
+        except ValueError:
+            return (
+                None,
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=attempt_num,
+                    outcome="bad_reply",
+                    status_code=200,
+                    may_have_reached_provider=True,
+                ),
+                False,
+            )
+        if not isinstance(data, dict):
+            return (
+                None,
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=attempt_num,
+                    outcome="bad_reply",
+                    status_code=200,
+                    may_have_reached_provider=True,
+                ),
+                False,
+            )
+
+        choices = data.get("choices")
+        content = ""
+        finish_reason = "error"
+        if isinstance(choices, list) and choices:
+            first_choice = choices[0]
+            if isinstance(first_choice, dict):
+                message = first_choice.get("message")
+                if isinstance(message, dict):
+                    raw_content = message.get("content")
+                    content = raw_content if isinstance(raw_content, str) else ""
+                raw_finish = first_choice.get("finish_reason")
+                finish_reason = str(raw_finish) if raw_finish is not None else "stop"
+
+        usage = data.get("usage")
+        usage_dict = usage if isinstance(usage, dict) else {}
+        prompt_tokens = _parse_non_negative_int(usage_dict.get("prompt_tokens"))
+        if prompt_tokens is None:
+            prompt_tokens = estimate_input_tokens(messages)
+        completion_tokens = _parse_non_negative_int(usage_dict.get("completion_tokens"))
+        if completion_tokens is None:
+            completion_tokens = (
+                max_tokens if max_tokens is not None else default_completion_tokens
+            )
+
         result = MockProviderResult(
             model=spec.pinned_model,
-            content=str(data["content"]),
-            prompt_tokens=int(data["prompt_tokens"]),
-            completion_tokens=int(data["completion_tokens"]),
-            finish_reason=str(data.get("finish_reason", "stop")),
+            content=content,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            finish_reason=finish_reason,
         )
         return (
             result,
@@ -270,6 +426,7 @@ async def _execute_http_attempt(
                 status_code=200,
                 prompt_tokens=result.prompt_tokens,
                 completion_tokens=result.completion_tokens,
+                may_have_reached_provider=True,
             ),
             False,
         )
@@ -304,6 +461,7 @@ async def call_provider(
     redis_client: Redis | None = None,
     http_client: httpx.AsyncClient | None = None,
     allow_model_switch: bool = False,
+    max_tokens: int | None = None,
 ) -> ProviderCallResult:
     """Call an allowed provider with circuit breaker, backup failover, and caps."""
     if candidates_override is not None:
@@ -321,6 +479,7 @@ async def call_provider(
             requested_model, team, allow_model_switch=allow_model_switch
         )
 
+    candidates = [_spec_with_config(spec, settings) for spec in candidates]
     attempts: list[AttemptRecord] = attempts_out if attempts_out is not None else []
     max_attempts = 1 + max(0, settings.max_retries)
 
@@ -328,9 +487,22 @@ async def call_provider(
         if spec.endpoint_url:
             validate_provider_url(spec.endpoint_url)
 
-    # RTE-07: filter out providers whose circuit breaker is open.
+    # RTE-07: filter out providers whose circuit breaker is open or API key is missing.
     active_candidates: list[ProviderSpec] = []
     for spec in candidates:
+        if spec.provider in {"groq", "openai"} and not _provider_api_key(
+            spec.provider, settings
+        ):
+            attempts.append(
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=0,
+                    outcome="missing_api_key",
+                    may_have_reached_provider=False,
+                )
+            )
+            continue
         if await is_circuit_open(redis_client, spec.provider):
             attempts.append(
                 AttemptRecord(
@@ -351,6 +523,7 @@ async def call_provider(
     deadline = time.monotonic() + settings.provider_total_timeout_seconds
     candidate_idx = 0
     no_retry_providers: set[str] = set()
+    groq_rate_limited = False
     try:
         for attempt_idx in range(max_attempts):
             remaining = deadline - time.monotonic()
@@ -366,6 +539,11 @@ async def call_provider(
             attempt_num = attempt_idx + 1
             spec = active_candidates[candidate_idx]
             attempt_timeout = min(settings.provider_timeout_seconds, remaining)
+            attempt_max_tokens = (
+                effective_output_tokens_for_spec(spec, max_tokens, settings)
+                if max_tokens is not None
+                else None
+            )
 
             if (
                 spec.provider in {"mock", "mock-backup"}
@@ -395,7 +573,6 @@ async def call_provider(
                             candidate_idx += 1
                         continue
                     raise
-                await record_provider_success(redis_client, spec.provider)
                 attempts.append(
                     AttemptRecord(
                         provider=spec.provider,
@@ -405,9 +582,13 @@ async def call_provider(
                         status_code=200,
                         prompt_tokens=result.prompt_tokens,
                         completion_tokens=result.completion_tokens,
+                        may_have_reached_provider=True,
                     )
                 )
+                await record_provider_success(redis_client, spec.provider)
                 return ProviderCallResult(result=result, attempts=attempts)
+
+            api_key = _provider_api_key(spec.provider, settings)
 
             if client is None:
                 client = (
@@ -428,6 +609,9 @@ async def call_provider(
                         messages,
                         attempt_num,
                         timeout_seconds=attempt_timeout,
+                        max_tokens=attempt_max_tokens,
+                        api_key=api_key,
+                        default_completion_tokens=settings.max_output_tokens,
                     ),
                     timeout=attempt_timeout,
                 )
@@ -456,7 +640,15 @@ async def call_provider(
             if result is not None:
                 await record_provider_success(redis_client, spec.provider)
                 return ProviderCallResult(result=result, attempts=attempts)
-            if record.status_code in {401, 403, 404}:
+            if record.outcome == "bad_reply":
+                raise GatewayError(status_code=502, code="bad_reply")
+            if spec.provider == "groq" and record.status_code == 429:
+                # On Groq 429, fail over to another approved provider if allowed;
+                # otherwise return 429 without retrying Groq.
+                groq_rate_limited = True
+                no_retry_providers.add(spec.provider)
+                candidate_idx += 1
+            elif record.status_code in {401, 403, 404}:
                 if record.status_code in {401, 403}:
                     await record_provider_failure(
                         redis_client,
@@ -481,4 +673,6 @@ async def call_provider(
         if owns_client and client is not None:
             await client.aclose()
 
+    if groq_rate_limited and attempts and attempts[-1].status_code == 429:
+        raise GatewayError(status_code=429, code="rate_limited")
     raise GatewayError(status_code=503, code="providers_unavailable")

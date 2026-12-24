@@ -59,9 +59,10 @@ async def test_rte_07_circuit_breaker_skips_failing_provider_and_resets() -> Non
         return httpx.Response(
             200,
             json={
-                "content": "ok-from-backup",
-                "prompt_tokens": 2,
-                "completion_tokens": 1,
+                "choices": [
+                    {"message": {"content": "ok-from-backup"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
             },
         )
 

@@ -156,7 +156,11 @@ def test_acc_04_tls_requires_https_for_remote_endpoints() -> None:
 @pytest.mark.anyio
 async def test_rte_04_retries_capped_and_only_for_transient_failures() -> None:
     team = _dummy_team()
-    settings = Settings(provider_timeout_seconds=5.0, max_retries=1)
+    settings = Settings(
+        provider_timeout_seconds=5.0,
+        max_retries=1,
+        openai_api_key="test-openai-key",
+    )
     spec = ProviderSpec(
         provider="mock",
         pinned_model="mock-model",
@@ -174,7 +178,10 @@ async def test_rte_04_retries_capped_and_only_for_transient_failures() -> None:
             raise httpx.ReadTimeout("timed out", request=request)
         return httpx.Response(
             200,
-            json={"content": "ok", "prompt_tokens": 2, "completion_tokens": 1},
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
         )
 
     res_timeout = await call_provider(
@@ -199,7 +206,10 @@ async def test_rte_04_retries_capped_and_only_for_transient_failures() -> None:
             return httpx.Response(429, json={"error": "rate_limited"})
         return httpx.Response(
             200,
-            json={"content": "ok", "prompt_tokens": 2, "completion_tokens": 1},
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
         )
 
     res_429 = await call_provider(
@@ -374,7 +384,11 @@ async def test_rte_03_401_403_404_fail_over_to_other_provider_and_400_never(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     team = _dummy_team()
-    settings = Settings(provider_timeout_seconds=5.0, max_retries=1)
+    settings = Settings(
+        provider_timeout_seconds=5.0,
+        max_retries=1,
+        openai_api_key="test-openai-key",
+    )
     failures_recorded: list[str] = []
 
     async def _rec_failure(_redis: object, provider: str, **_kwargs: object) -> None:
@@ -423,7 +437,11 @@ async def test_rte_03_401_403_404_fail_over_to_other_provider_and_400_never(
         if req.url.host == "p1.internal":
             return httpx.Response(403, json={"error": "forbidden"})
         return httpx.Response(
-            200, json={"content": "ok", "prompt_tokens": 2, "completion_tokens": 1}
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
         )
 
     res_403 = await call_provider(
@@ -445,7 +463,11 @@ async def test_rte_03_401_403_404_fail_over_to_other_provider_and_400_never(
         if req.url.host == "p1.internal":
             return httpx.Response(404, json={"error": "not_found"})
         return httpx.Response(
-            200, json={"content": "ok", "prompt_tokens": 2, "completion_tokens": 1}
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 2, "completion_tokens": 1},
+            },
         )
 
     res_404 = await call_provider(
@@ -789,6 +811,7 @@ async def test_rte_04_wall_clock_total_timeout_cancels_trickling_response() -> N
         provider_timeout_seconds=5.0,
         provider_total_timeout_seconds=0.12,
         max_retries=1,
+        openai_api_key="test-openai-key",
     )
 
     class _TricklingTransport(httpx.AsyncBaseTransport):
@@ -798,9 +821,10 @@ async def test_rte_04_wall_clock_total_timeout_cancels_trickling_response() -> N
             return httpx.Response(
                 200,
                 json={
-                    "content": "too_late",
-                    "prompt_tokens": 1,
-                    "completion_tokens": 1,
+                    "choices": [
+                        {"message": {"content": "too_late"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1},
                 },
             )
 
@@ -873,17 +897,19 @@ async def test_rte_04_trickle_primary_cancels_and_backup_succeeds(
                 return httpx.Response(
                     200,
                     json={
-                        "content": "slow",
-                        "prompt_tokens": 1,
-                        "completion_tokens": 1,
+                        "choices": [
+                            {"message": {"content": "slow"}, "finish_reason": "stop"}
+                        ],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
                     },
                 )
             return httpx.Response(
                 200,
                 json={
-                    "content": "backup-ok",
-                    "prompt_tokens": 10,
-                    "completion_tokens": 5,
+                    "choices": [
+                        {"message": {"content": "backup-ok"}, "finish_reason": "stop"}
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                 },
             )
 
@@ -936,6 +962,7 @@ async def test_rte_04_trickle_primary_cancels_and_backup_succeeds(
             provider_timeout_seconds=0.10,
             provider_total_timeout_seconds=0.40,
             max_retries=1,
+            openai_api_key="test-openai-key",
         ),
         session=AsyncMock(add=MagicMock()),
     )
@@ -948,3 +975,939 @@ async def test_rte_04_trickle_primary_cancels_and_backup_succeeds(
     assert resp.model == "mock-backup"
     assert resp.choices[0].message.content == "backup-ok"
     assert settled[-1] == min(est_single * 2, est_single + backup_cost)
+
+
+@pytest.mark.anyio
+async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    rate = Decimal("100.00")
+    groq_team = Team(
+        id=uuid.uuid4(),
+        name="groq-team",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=groq_team,
+        app=App(id=uuid.uuid4(), team_id=groq_team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+
+    reserved: list[Decimal] = []
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        reserved.append(est)
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    seen_requests: list[tuple[str, str | None, dict[str, object]]] = []
+    orig_call_provider = provider_adapter.call_provider
+
+    def _groq_ok(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(
+            (
+                str(request.url),
+                request.headers.get("authorization"),
+                json.loads(request.content.decode("utf-8")),
+            )
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": "Groq reply ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+            },
+        )
+
+    transport = httpx.MockTransport(_groq_ok)
+
+    async def _call_with_transport(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        team: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            team,
+            settings,
+            transport=transport,
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
+
+    settings = Settings(
+        usd_to_bdt_rate=rate,
+        groq_api_key="gsk_test_secret_123",
+        groq_base_url="https://api.groq.com/openai/v1",
+        groq_max_output_tokens=500,
+        max_retries=0,
+    )
+
+    # 1. Request max_tokens=800 -> capped to 500 in body and budget reservation.
+    resp_capped = await run_chat_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="openai/gpt-oss-20b",
+            messages=[ChatMessage(role="user", content="Hi")],
+            max_tokens=800,
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=settings,
+        session=AsyncMock(add=MagicMock()),
+    )
+    assert resp_capped.choices[0].message.content == "Groq reply ok"
+    url_1, auth_1, body_1 = seen_requests[0]
+    assert url_1 == "https://api.groq.com/openai/v1/chat/completions"
+    assert auth_1 == "Bearer gsk_test_secret_123"
+    assert body_1 == {
+        "model": "openai/gpt-oss-20b",
+        "messages": [{"role": "user", "content": "Hi"}],
+        "max_completion_tokens": 500,
+        "reasoning_effort": "low",
+    }
+    est_in = estimate_input_tokens([{"role": "user", "content": "Hi"}])
+    expected_res_500 = compute_cost_bdt(
+        est_in,
+        500,
+        rate,
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+    )
+    assert reserved[0] == expected_res_500
+
+    # 2. Request max_tokens=120 -> 120 (< 500) used in body and budget reservation.
+    await run_chat_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="openai/gpt-oss-20b",
+            messages=[ChatMessage(role="user", content="Hi")],
+            max_tokens=120,
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=settings,
+        session=AsyncMock(add=MagicMock()),
+    )
+    assert seen_requests[1][2]["max_completion_tokens"] == 120
+    expected_res_120 = compute_cost_bdt(
+        est_in,
+        120,
+        rate,
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+    )
+    assert reserved[1] == expected_res_120
+
+
+@pytest.mark.anyio
+async def test_rte_03_groq_empty_reply_and_missing_usage_conservative_billing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate = Decimal("100.00")
+    groq_team = Team(
+        id=uuid.uuid4(),
+        name="groq-team",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=groq_team,
+        app=App(id=uuid.uuid4(), team_id=groq_team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    orig_call_provider = provider_adapter.call_provider
+    mode = "missing_usage"
+
+    def _transport_fn(_request: httpx.Request) -> httpx.Response:
+        if mode == "missing_usage":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": ""}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+            },
+        )
+
+    transport = httpx.MockTransport(_transport_fn)
+
+    async def _call_with_transport(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        team: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            team,
+            settings,
+            transport=transport,
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
+    settings = Settings(
+        usd_to_bdt_rate=rate,
+        groq_api_key="gsk_test_secret_123",
+        max_retries=0,
+    )
+
+    # 1. Missing usage -> conservative billing (estimated input + capped max_tokens).
+    resp = await run_chat_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="openai/gpt-oss-20b",
+            messages=[ChatMessage(role="user", content="Hi")],
+            max_tokens=200,
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=settings,
+        session=AsyncMock(add=MagicMock()),
+    )
+    est_in = estimate_input_tokens([{"role": "user", "content": "Hi"}])
+    assert resp.usage.prompt_tokens == est_in
+    assert resp.usage.completion_tokens == 200
+    assert settled[-1] == compute_cost_bdt(
+        est_in,
+        200,
+        rate,
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+    )
+
+    # 2. Empty reply -> rejected 502 bad_reply, conservative billing still settled.
+    mode = "empty_reply"
+    with pytest.raises(GatewayError) as exc_info:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="openai/gpt-oss-20b",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=200,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=settings,
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "bad_reply"
+    assert settled[-1] == compute_cost_bdt(
+        10,
+        0,
+        rate,
+        input_usd_per_1m=Decimal("0.075"),
+        output_usd_per_1m=Decimal("0.30"),
+    )
+
+
+@pytest.mark.anyio
+async def test_rte_03_groq_429_with_and_without_backup_and_key_not_leaked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret_key = "gsk_super_secret_never_log_me"
+    settings = Settings(
+        groq_api_key=secret_key,
+        groq_base_url="https://api.groq.com/openai/v1",
+        openai_api_key="test-openai-key",
+        max_retries=1,
+    )
+    groq_only_team = Team(
+        id=uuid.uuid4(),
+        name="groq-only",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+
+    # 1. Groq 429 without backup -> returns 429 without retry; key never leaked.
+    groq_calls = 0
+
+    def _groq_429(_request: httpx.Request) -> httpx.Response:
+        nonlocal groq_calls
+        groq_calls += 1
+        return httpx.Response(429, json={"error": {"message": "rate limited"}})
+
+    attempts_no_backup: list[provider_adapter.AttemptRecord] = []
+    with caplog.at_level("DEBUG"):
+        with pytest.raises(GatewayError) as exc_429:
+            await call_provider(
+                "openai/gpt-oss-20b",
+                [{"role": "user", "content": "hi"}],
+                groq_only_team,
+                settings,
+                transport=httpx.MockTransport(_groq_429),
+                attempts_out=attempts_no_backup,
+                max_tokens=100,
+            )
+    assert exc_429.value.status_code == 429
+    assert exc_429.value.code == "rate_limited"
+    assert groq_calls == 1
+    assert len(attempts_no_backup) == 1
+    assert secret_key not in caplog.text
+    assert secret_key not in str(exc_429.value)
+    assert secret_key not in str(attempts_no_backup)
+
+    # 2. Groq 429 with another approved backup -> fails over to backup and succeeds.
+    backup_team = Team(
+        id=uuid.uuid4(),
+        name="groq-plus-backup",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq", "openai"],
+        allowed_models=["openai/gpt-oss-20b", "mock-model"],
+    )
+    candidates = [
+        ProviderSpec(
+            provider="groq",
+            pinned_model="openai/gpt-oss-20b",
+            endpoint_url="https://api.groq.com/openai/v1/chat/completions",
+        ),
+        ProviderSpec(
+            provider="openai",
+            pinned_model="mock-model",
+            endpoint_url="https://backup.internal/v1/chat/completions",
+        ),
+    ]
+    seen_hosts: list[str] = []
+
+    def _groq_429_then_backup(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "api.groq.com":
+            return httpx.Response(429, json={"error": {"message": "rate limited"}})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "backup-ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 3},
+            },
+        )
+
+    res = await call_provider(
+        "auto",
+        [{"role": "user", "content": "hi"}],
+        backup_team,
+        settings,
+        transport=httpx.MockTransport(_groq_429_then_backup),
+        candidates_override=candidates,
+        allow_model_switch=True,
+        max_tokens=100,
+    )
+    assert seen_hosts == ["api.groq.com", "backup.internal"]
+    assert res.result.content == "backup-ok"
+    assert res.attempts[0].status_code == 429
+    assert res.attempts[1].outcome == "success"
+    assert secret_key not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_rte_03_missing_api_key_skips_and_charges_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate = Decimal("100.00")
+    team_with_backup = Team(
+        id=uuid.uuid4(),
+        name="groq-then-openai",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq", "openai"],
+        allowed_models=["openai/gpt-oss-20b", "test-openai-backup"],
+    )
+    monkeypatch.setitem(
+        provider_adapter.PINNED_MODELS,
+        "test-openai-backup",
+        ProviderSpec(provider="openai", pinned_model="test-openai-backup"),
+    )
+
+    seen_urls: list[str] = []
+
+    def _backup_ok(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {"message": {"content": "backup-ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2},
+            },
+        )
+
+    # 1. Groq has no key -> skipped without sending; OpenAI backup is tried.
+    res = await call_provider(
+        "auto",
+        [{"role": "user", "content": "hi"}],
+        team_with_backup,
+        Settings(
+            groq_api_key="",
+            openai_api_key="sk-backup-key",
+            openai_base_url="https://backup.example/v1",
+            max_retries=1,
+        ),
+        transport=httpx.MockTransport(_backup_ok),
+        allow_model_switch=True,
+        max_tokens=100,
+    )
+    assert seen_urls == ["https://backup.example/v1/chat/completions"]
+    assert res.result.content == "backup-ok"
+    assert res.attempts[0].outcome == "missing_api_key"
+
+    # 2. No provider has a key -> nothing sent, 503 returned, 0 settled.
+    groq_only_team = Team(
+        id=uuid.uuid4(),
+        name="groq-only",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=groq_only_team,
+        app=App(id=uuid.uuid4(), team_id=groq_only_team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    sent_calls = 0
+
+    def _never_called(_request: httpx.Request) -> httpx.Response:
+        nonlocal sent_calls
+        sent_calls += 1
+        return httpx.Response(500)
+
+    orig_call_provider = provider_adapter.call_provider
+
+    async def _call_no_key(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        team: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            team,
+            settings,
+            transport=httpx.MockTransport(_never_called),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_no_key)
+    with pytest.raises(GatewayError) as exc_info:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="openai/gpt-oss-20b",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=100,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=rate, groq_api_key=""),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert exc_info.value.status_code == 503
+    assert sent_calls == 0
+    assert settled == [Decimal("0")]
+
+
+@pytest.mark.anyio
+async def test_acc_07_rte_03_provably_unbilled_failures_settle_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate = Decimal("100.00")
+    team = Team(
+        id=uuid.uuid4(),
+        name="groq-only",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq"],
+        allowed_models=["openai/gpt-oss-20b"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=team,
+        app=App(id=uuid.uuid4(), team_id=team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    reserved: list[Decimal] = []
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        reserved.append(est)
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    orig_call_provider = provider_adapter.call_provider
+    mode: str | int = "connect_error"
+
+    def _transport_fn(request: httpx.Request) -> httpx.Response:
+        if mode == "connect_error":
+            raise httpx.ConnectError("refused", request=request)
+        assert isinstance(mode, int)
+        return httpx.Response(mode, json={"error": "err"})
+
+    async def _call_with_mode(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        t: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            t,
+            settings,
+            transport=httpx.MockTransport(_transport_fn),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_with_mode)
+    settings = Settings(
+        usd_to_bdt_rate=rate,
+        groq_api_key="gsk_test_key",
+        max_retries=0,
+    )
+
+    for case in ("connect_error", 400, 401, 403, 404, 429):
+        mode = case
+        with pytest.raises(GatewayError) as exc_info:
+            await run_chat_pipeline(
+                auth_header="Bearer gw_dummy",
+                payload=ChatCompletionRequest(
+                    model="openai/gpt-oss-20b",
+                    messages=[ChatMessage(role="user", content="Hi")],
+                    max_tokens=100,
+                ),
+                request_id=str(uuid.uuid4()),
+                body_bytes=32,
+                settings=settings,
+                session=AsyncMock(add=MagicMock()),
+            )
+        expected_status = 429 if case == 429 else 503
+        assert exc_info.value.status_code == expected_status
+        assert settled[-1] == Decimal("0"), f"case={case}"
+
+    # 503 may have reached provider -> still settles reserved amount.
+    mode = 503
+    with pytest.raises(GatewayError) as exc_503:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="openai/gpt-oss-20b",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=100,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=settings,
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert exc_503.value.status_code == 503
+    assert settled[-1] == reserved[-1]
+    assert settled[-1] > Decimal("0")
+
+
+@pytest.mark.anyio
+async def test_acc_03_04_full_pipeline_openai_base_url_and_https_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate = Decimal("100.00")
+    monkeypatch.setitem(
+        provider_adapter.PINNED_MODELS,
+        "test-openai-model",
+        ProviderSpec(provider="openai", pinned_model="test-openai-model"),
+    )
+    team = Team(
+        id=uuid.uuid4(),
+        name="openai-team",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["openai"],
+        allowed_models=["test-openai-model"],
+    )
+    dummy_auth = AuthenticatedApp(
+        team=team,
+        app=App(id=uuid.uuid4(), team_id=team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    seen_calls: list[tuple[str, str | None]] = []
+    orig_call_provider = provider_adapter.call_provider
+
+    def _capture_transport(request: httpx.Request) -> httpx.Response:
+        seen_calls.append((str(request.url), request.headers.get("authorization")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    async def _call_with_capture(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        t: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            t,
+            settings,
+            transport=httpx.MockTransport(_capture_transport),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_with_capture)
+
+    # 1. HTTPS OPENAI_BASE_URL decides where the OpenAI key goes.
+    resp = await run_chat_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="test-openai-model",
+            messages=[ChatMessage(role="user", content="Hi")],
+            max_tokens=64,
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=Settings(
+            usd_to_bdt_rate=rate,
+            openai_api_key="sk-test-openai-key",
+            openai_base_url="https://custom-openai.example/v1",
+            max_retries=0,
+        ),
+        session=AsyncMock(add=MagicMock()),
+    )
+    assert resp.choices[0].message.content == "ok"
+    assert seen_calls == [
+        (
+            "https://custom-openai.example/v1/chat/completions",
+            "Bearer sk-test-openai-key",
+        )
+    ]
+
+    # 2. Non-HTTPS remote OPENAI_BASE_URL is rejected without sending the key.
+    seen_calls.clear()
+    with pytest.raises(GatewayError) as exc_http:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="test-openai-model",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=64,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(
+                usd_to_bdt_rate=rate,
+                openai_api_key="sk-test-openai-key",
+                openai_base_url="http://insecure-remote.example/v1",
+                max_retries=0,
+            ),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert exc_http.value.status_code == 503
+    assert seen_calls == []
+    assert settled[-1] == Decimal("0")
+
+
+@pytest.mark.anyio
+async def test_acc_07_success_recording_failure_and_unexpected_error_after_free_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rate = Decimal("100.00")
+    team = Team(
+        id=uuid.uuid4(),
+        name="groq-plus-openai",
+        budget_limit_bdt=Decimal("500.000000"),
+        allowed_providers=["groq", "openai"],
+        allowed_models=["openai/gpt-oss-20b", "test-openai-model"],
+    )
+    monkeypatch.setitem(
+        provider_adapter.PINNED_MODELS,
+        "test-openai-model",
+        ProviderSpec(provider="openai", pinned_model="test-openai-model"),
+    )
+    dummy_auth = AuthenticatedApp(
+        team=team,
+        app=App(id=uuid.uuid4(), team_id=team.id, name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    reserved: list[Decimal] = []
+    settled: list[Decimal] = []
+
+    async def _cap_reserve(
+        _session: object, _team: object, _req_id: str, est: Decimal
+    ) -> AsyncMock:
+        reserved.append(est)
+        return AsyncMock(reserved_bdt=est)
+
+    async def _cap_settle(_session: object, _res: object, billed: Decimal) -> None:
+        settled.append(billed)
+
+    monkeypatch.setattr(pipeline, "reserve_budget", _cap_reserve)
+    monkeypatch.setattr(pipeline, "settle_reservation", _cap_settle)
+
+    orig_call_provider = provider_adapter.call_provider
+
+    # 1. Provider replies 200 OK, then record_provider_success fails -> not 0.
+    monkeypatch.setattr(
+        provider_adapter,
+        "record_provider_success",
+        AsyncMock(side_effect=RuntimeError("redis_boom")),
+    )
+
+    def _ok_transport(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+            },
+        )
+
+    async def _call_ok_then_fail_record(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        t: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            t,
+            settings,
+            transport=httpx.MockTransport(_ok_transport),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_ok_then_fail_record)
+    with pytest.raises(RuntimeError, match="redis_boom"):
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="openai/gpt-oss-20b",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=100,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(
+                usd_to_bdt_rate=rate,
+                groq_api_key="gsk_test_key",
+                max_retries=0,
+            ),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert settled[-1] == reserved[-1]
+    assert settled[-1] > Decimal("0")
+
+    # 2. Attempt 1 is free (ConnectError), then attempt 2 raises an unexpected
+    # error before being recorded -> must settle reserved, not 0.
+    monkeypatch.setattr(
+        provider_adapter, "record_provider_success", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        provider_adapter, "record_provider_failure", AsyncMock(return_value=None)
+    )
+
+    def _free_then_unrecorded_crash(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "api.groq.com":
+            raise httpx.ConnectError("refused", request=request)
+        raise RuntimeError("unexpected_transport_crash")
+
+    async def _call_free_then_crash(
+        requested_model: str,
+        messages: list[dict[str, str]],
+        t: Team,
+        settings: Settings,
+        **kwargs: object,
+    ) -> provider_adapter.ProviderCallResult:
+        return await orig_call_provider(
+            requested_model,
+            messages,
+            t,
+            settings,
+            transport=httpx.MockTransport(_free_then_unrecorded_crash),
+            attempts_out=kwargs.get("attempts_out"),  # type: ignore[arg-type]
+            allow_model_switch=bool(kwargs.get("allow_model_switch", False)),
+            max_tokens=kwargs.get("max_tokens"),  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "call_provider", _call_free_then_crash)
+    with pytest.raises(RuntimeError, match="unexpected_transport_crash"):
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                messages=[ChatMessage(role="user", content="Hi")],
+                max_tokens=100,
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(
+                usd_to_bdt_rate=rate,
+                groq_api_key="gsk_test_key",
+                openai_api_key="sk_test_key",
+                openai_base_url="https://backup.example/v1",
+                max_retries=1,
+            ),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert settled[-1] == reserved[-1]
+    assert settled[-1] > Decimal("0")

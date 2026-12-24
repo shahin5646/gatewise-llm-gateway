@@ -63,7 +63,12 @@ async def test_rte_03_switches_to_approved_backup_on_primary_failure() -> None:
             return httpx.Response(503, json={"error": "primary_down"})
         return httpx.Response(
             200,
-            json={"content": "backup-ok", "prompt_tokens": 4, "completion_tokens": 2},
+            json={
+                "choices": [
+                    {"message": {"content": "backup-ok"}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
+            },
         )
 
     res = await call_provider(

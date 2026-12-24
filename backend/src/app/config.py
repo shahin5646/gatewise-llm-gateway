@@ -16,6 +16,13 @@ class Settings(BaseSettings):
     admin_token: str = ""
     # ACC-03: provider keys come from environment variables, never hardcoded.
     openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    groq_api_key: str = ""
+    groq_base_url: str = "https://api.groq.com/openai/v1"
+    groq_max_output_tokens: int = 500
+    # Notional price; see Groq pricing page (https://groq.com/pricing).
+    groq_input_usd_per_1m: Decimal = Decimal("0.075")
+    groq_output_usd_per_1m: Decimal = Decimal("0.30")
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
     local_model_url: str = ""
@@ -50,6 +57,7 @@ class Settings(BaseSettings):
     @field_validator(
         "max_request_bytes",
         "max_output_tokens",
+        "groq_max_output_tokens",
         "rate_limit_per_minute",
         "max_retries",
         "circuit_breaker_failure_threshold",
@@ -67,6 +75,7 @@ class Settings(BaseSettings):
             defaults = {
                 "max_request_bytes": 65536,
                 "max_output_tokens": 1024,
+                "groq_max_output_tokens": 500,
                 "rate_limit_per_minute": 60,
                 "max_retries": 1,
                 "circuit_breaker_failure_threshold": 3,
@@ -136,6 +145,41 @@ class Settings(BaseSettings):
     def _default_empty_qdrant_url(cls, value: object) -> object:
         if value == "" or value is None:
             return "http://localhost:6333"
+        return value
+
+    @field_validator("groq_max_output_tokens")
+    @classmethod
+    def _validate_groq_max_output_tokens(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("GROQ_MAX_OUTPUT_TOKENS must be at least 1")
+        return value
+
+    @field_validator("groq_base_url", mode="before")
+    @classmethod
+    def _default_empty_groq_base_url(cls, value: object) -> object:
+        if value == "" or value is None:
+            return "https://api.groq.com/openai/v1"
+        return value
+
+    @field_validator("openai_base_url", mode="before")
+    @classmethod
+    def _default_empty_openai_base_url(cls, value: object) -> object:
+        if value == "" or value is None:
+            return "https://api.openai.com/v1"
+        return value
+
+    @field_validator("groq_input_usd_per_1m", mode="before")
+    @classmethod
+    def _default_empty_groq_input_price(cls, value: object) -> object:
+        if value == "" or value is None:
+            return Decimal("0.075")
+        return value
+
+    @field_validator("groq_output_usd_per_1m", mode="before")
+    @classmethod
+    def _default_empty_groq_output_price(cls, value: object) -> object:
+        if value == "" or value is None:
+            return Decimal("0.30")
         return value
 
     @field_validator("usd_to_bdt_rate", mode="before")

@@ -42,6 +42,7 @@ from app.masking import mask_messages, reject_secrets, restore_placeholders
 from app.providers.adapter import (
     AttemptRecord,
     call_provider,
+    effective_reservation_output_tokens,
     get_model_prices,
     max_allowed_model_prices,
     resolve_provider_spec,
@@ -109,7 +110,9 @@ def _with_unknown_attempt_charges(
     attempts: list[AttemptRecord],
 ) -> Decimal:
     """Add 1 attempt's estimate per unknown-usage attempt, capped at reservation."""
-    unknown_attempts = sum(1 for a in attempts if a.may_have_reached_provider)
+    unknown_attempts = sum(
+        1 for a in attempts if a.may_have_reached_provider and a.outcome != "success"
+    )
     if unknown_attempts <= 0:
         return billed_bdt
     return min(reserved_bdt, billed_bdt + single_attempt_bdt * unknown_attempts)
@@ -211,11 +214,14 @@ async def run_chat_pipeline(
                 raise GatewayError(status_code=503, code="check_unavailable")
             est_input_tokens = estimate_input_tokens(masked_messages)
             # ACC-07, RTE-04: reserve worst-case allowed model across all attempts.
-            max_in_usd, max_out_usd = max_allowed_model_prices(auth.team)
+            max_in_usd, max_out_usd = max_allowed_model_prices(auth.team, settings)
+            reservation_max_tokens = effective_reservation_output_tokens(
+                payload.model, auth.team, effective_max_tokens, settings
+            )
             max_attempts = 1 + max(0, settings.max_retries)
             single_attempt_bdt = compute_cost_bdt(
                 est_input_tokens,
-                effective_max_tokens,
+                reservation_max_tokens,
                 settings.usd_to_bdt_rate,
                 input_usd_per_1m=max_in_usd,
                 output_usd_per_1m=max_out_usd,
@@ -327,12 +333,13 @@ async def run_chat_pipeline(
                     redis_client=active_redis,
                     http_client=http_client,
                     allow_model_switch=(payload.model == "auto"),
+                    max_tokens=effective_max_tokens,
                 )
                 result = provider_call.result
                 prompt_tokens = result.prompt_tokens
                 completion_tokens = result.completion_tokens
                 used_model = result.model
-                price_in_usd, price_out_usd = get_model_prices(result.model)
+                price_in_usd, price_out_usd = get_model_prices(result.model, settings)
 
                 # 10. Reply checks (REP-01, REP-02, REP-03, FAIL-01)
                 checked_content = validate_reply(
@@ -370,11 +377,40 @@ async def run_chat_pipeline(
 
                 # 12. Restore placeholders (PII-05, PII-06)
                 restored_content = restore_placeholders(checked_content, mapping)
+            except GatewayError:
+                # ACC-07, ORD-02: settle 0 before provider call or when every
+                # attempt is provably unbilled (never sent, 400/401/403/404/429).
+                if result is not None:
+                    p_in, p_out = get_model_prices(result.model, settings)
+                    price_in_usd, price_out_usd = p_in, p_out
+                    failure_cost = compute_cost_bdt(
+                        result.prompt_tokens,
+                        result.completion_tokens,
+                        settings.usd_to_bdt_rate,
+                        input_usd_per_1m=p_in,
+                        output_usd_per_1m=p_out,
+                    )
+                    failure_cost = _with_unknown_attempt_charges(
+                        failure_cost,
+                        single_attempt_bdt,
+                        reservation.reserved_bdt,
+                        attempts,
+                    )
+                elif provider_called:
+                    if all(not a.may_have_reached_provider for a in attempts):
+                        failure_cost = Decimal("0")
+                    else:
+                        failure_cost = reservation.reserved_bdt
+                else:
+                    failure_cost = Decimal("0")
+                cost_bdt = failure_cost
+                pending_settlement = (reservation, failure_cost)
+                raise
             except Exception:
                 # ACC-07, ORD-02: settle 0 only before provider call; settle billed
                 # usage if known, otherwise settle full reserved amount.
                 if result is not None:
-                    p_in, p_out = get_model_prices(result.model)
+                    p_in, p_out = get_model_prices(result.model, settings)
                     price_in_usd, price_out_usd = p_in, p_out
                     failure_cost = compute_cost_bdt(
                         result.prompt_tokens,
@@ -398,7 +434,7 @@ async def run_chat_pipeline(
                 raise
 
             # 13. Cost settlement (ACC-07)
-            p_in, p_out = get_model_prices(result.model)
+            p_in, p_out = get_model_prices(result.model, settings)
             price_in_usd, price_out_usd = p_in, p_out
             billed_bdt = compute_cost_bdt(
                 result.prompt_tokens,
