@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: gateway
+          POSTGRES_DB: gateway
+          POSTGRES_PASSWORD: ci-postgres-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U gateway -d gateway"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7.4.2
+        ports:
+          - 6379:6379
+        options: >-
+          --entrypoint redis-server
+          --health-cmd "redis-cli -a ci-redis-password ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        # Pass --requirepass via command isn't supported directly on service; set via env or command below.
+      qdrant:
+        image: qdrant/qdrant:v1.15.1
+        env:
+          QDRANT__SERVICE__API_KEY: ci-qdrant-api-key
+        ports:
+          - 6333:6333
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Redis password
+        run: redis-cli -h 127.0.0.1 -p 6379 CONFIG SET requirepass ci-redis-password
+        continue-on-error: true
+
+      - name: Wait for Qdrant
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:6333/readyz; then
+              exit 0
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Run checks
+        working-directory: backend
+        env:
+          DATABASE_URL: postgresql+psycopg://gateway:ci-postgres-password@127.0.0.1:5432/gateway
+          REDIS_URL: redis://:ci-redis-password@127.0.0.1:6379/0
+          QDRANT_URL: http://127.0.0.1:6333
+          QDRANT_API_KEY: ci-qdrant-api-key
+          ADMIN_TOKEN: ci-admin-token-value
+          USD_TO_BDT_RATE: "124.96"
+        run: uv run python scripts/check.py

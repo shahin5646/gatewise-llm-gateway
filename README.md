@@ -1,5 +1,7 @@
 # Gatewise
 
+[![CI](https://github.com/shahin5646/gatewise-llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/shahin5646/gatewise-llm-gateway/actions/workflows/ci.yml)
+
 Gatewise is an LLM gateway built for **Kolpona Pay**, a fictional Bangladeshi fintech created for this project. All company details, customer scenarios, and test data in this repository are made up.
 
 > **Test scope:** Automated end-to-end tests and load benchmarks in this repository were measured against the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs. One live Groq call (`openai/gpt-oss-20b`) succeeded on 24 December 2026 (`200 OK`, `83` input / `134` output tokens, `531 ms`); one call does not prove failover or answer quality. No cost savings or answer quality claims are made.
@@ -118,11 +120,19 @@ BACKUP_RETENTION_DAYS=14
 TIMEZONE=Asia/Dhaka
 ```
 
-### 2. Start services, migrate, and run checks
+### 2. One-command Docker startup (or local `uv` workflow)
+
+First create `.env` (from `.env.example`) and `backend/.env` (from `backend/.env.example`) as shown above, then start PostgreSQL, Redis, Qdrant, migrations, and the gateway (`127.0.0.1:8000` only) with one command:
+
+```powershell
+docker compose up -d --build
+```
+
+Or run the gateway locally with `uv` (keeping `127.0.0.1` in `backend/.env`):
 
 ```bash
 # 1. Start PostgreSQL, Redis, and Qdrant
-docker compose --profile stage2 up -d postgres redis qdrant
+docker compose up -d postgres redis qdrant
 
 # 2. Install dependencies and run migrations (from backend/)
 cd backend

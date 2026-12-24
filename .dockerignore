@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+.venv
+backend/.venv
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.git/
+*.log
+*.diff
