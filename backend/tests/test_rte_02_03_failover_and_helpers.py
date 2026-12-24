@@ -73,6 +73,7 @@ async def test_rte_03_switches_to_approved_backup_on_primary_failure() -> None:
         settings,
         transport=httpx.MockTransport(_fail_primary_then_ok_backup),
         candidates_override=candidates,
+        allow_model_switch=True,
     )
     assert seen_hosts == ["primary.internal", "backup.internal"]
     assert res.result.model == "mock-backup"
@@ -110,13 +111,47 @@ async def test_rte_03_mock_provider_down_fails_over_to_mock_backup(
 
     monkeypatch.setattr(provider_adapter, "call_mock_provider", _mock_down_primary)
     res = await call_provider(
-        "auto", [{"role": "user", "content": "hi"}], team, settings
+        "auto",
+        [{"role": "user", "content": "hi"}],
+        team,
+        settings,
+        allow_model_switch=True,
     )
     assert res.result.model == "mock-backup"
     assert res.result.content == "mock-backup-reply"
     assert len(res.attempts) == 2
     assert res.attempts[0].model == "mock-model"
     assert res.attempts[1].model == "mock-backup"
+
+
+@pytest.mark.anyio
+async def test_rte_08_named_model_never_switches_to_different_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    team = _team()
+    settings = Settings(provider_timeout_seconds=5.0, max_retries=1)
+    seen_models: list[str] = []
+
+    async def _mock_down_primary(
+        model: str, messages: list[dict[str, str]]
+    ) -> MockProviderResult:
+        seen_models.append(model)
+        if model == "mock-model":
+            raise GatewayError(status_code=503, code="providers_unavailable")
+        return MockProviderResult(
+            model=model,
+            content="mock-backup-reply",
+            prompt_tokens=3,
+            completion_tokens=2,
+        )
+
+    monkeypatch.setattr(provider_adapter, "call_mock_provider", _mock_down_primary)
+    with pytest.raises(GatewayError) as exc_info:
+        await call_provider(
+            "mock-model", [{"role": "user", "content": "hi"}], team, settings
+        )
+    assert exc_info.value.status_code == 503
+    assert seen_models == ["mock-model", "mock-model"]
 
 
 @pytest.mark.anyio

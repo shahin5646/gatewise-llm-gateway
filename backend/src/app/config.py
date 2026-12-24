@@ -34,6 +34,7 @@ class Settings(BaseSettings):
     rate_limit_per_minute: int = 60
     # RTE-04, RTE-07: configurable timeout, retry cap, and circuit breaker.
     provider_timeout_seconds: float = 30.0
+    provider_total_timeout_seconds: float = 45.0
     max_retries: int = 1
     circuit_breaker_failure_threshold: int = 3
     circuit_breaker_cooldown_seconds: int = 30

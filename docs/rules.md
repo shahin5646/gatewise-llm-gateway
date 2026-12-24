@@ -71,7 +71,7 @@ flowchart TD
   *Why: client apps need stable behaviour.*
 - [ ] **ACC-06** Enforce rate, request size and budget limits before calling a provider. #stage1
   *Why: one app could drain money or capacity.*
-- [ ] **ACC-07** Reserve the cost of the most expensive allowed model, covering all permitted attempts. Correct it afterwards and release abandoned reservations. #stage1
+- [ ] **ACC-07** Reserve the cost of the most expensive allowed model, covering all permitted attempts. Correct it afterwards and release abandoned reservations. When a backup succeeds after an attempt that may have reached a provider (such as a read timeout), charge that attempt one attempt's reserved estimate plus the backup's actual cost (capped at the reservation); charge nothing for an unsent request (such as a connection failure). #stage1
   *Why: the model is not chosen yet, and parallel requests can overspend.*
 - [ ] **ACC-08** Set a maximum output length on every request. #stage1
   *Why: a budget reservation needs an upper limit.*
@@ -149,7 +149,7 @@ flowchart TD
   *Why: failover can send data somewhere unapproved.*
 - [ ] **RTE-02** Treat embedding and checker calls like any provider call: allowed list, budget and logging. #stage2
   *Why: they can also send data out and cost money.*
-- [ ] **RTE-03** Switch to an approved backup when a provider fails or times out. #stage2
+- [ ] **RTE-03** Switch to an approved backup when a provider fails or times out. A named model retries or switches only across providers offering that model (`auto` may switch models). Do not retry the same provider on `401`/`403`/`404` (`401`/`403` count toward the circuit breaker; `404` does not), and never fail over on `400`. #stage2
   *Why: one outage should not stop every app.*
 - [ ] **RTE-04** Cap retries and timeouts. #stage1
   *Why: every attempt can cost money.*
@@ -251,7 +251,7 @@ Set each one before testing it.
 | Cache expiry | CAC-07 | 86400 seconds (24 hours) |
 | Rate and request size limits | ACC-06 | 60 requests/min per app; 65536 bytes max request |
 | Maximum output length | ACC-08 | 1024 tokens |
-| Retry limit and timeouts | RTE-04 | 1 retry (max 2 attempts), 30s timeout |
+| Retry limit and timeouts | RTE-04 | 1 retry (max 2 attempts), 30s per-attempt timeout, 45s total timeout across attempts |
 | Budget period | LOG-06 | calendar month, resets 00:00 on the 1st, Asia/Dhaka |
 | Log retention | LOG-07 | 90 days (min 31 days; unsettled requests skipped; automatic UTC purge at startup and every 24h) |
 | Backup retention | PII-08 | 14 days (GPG public-key encrypted PostgreSQL dumps; Qdrant excluded) |

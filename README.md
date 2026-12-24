@@ -52,6 +52,8 @@ Measured with `grafana/k6` (`60s` per run, `RATE_LIMIT_PER_MINUTE=100000`, `budg
 | Single team | `mock` | `4` | `10` | `1` | `157.00/s` | `56.86 ms` | `120.56 ms` | `160.00 ms` | FAIL |
 | Multi-team | `mock` | `4` | `10` | `5` | `345.88/s` | `28.12 ms` | `36.35 ms` | `42.85 ms` | PASS |
 
+Measured on commit `46c54a7` on a local Windows laptop. A later rerun of the same commit was about 10% slower, so treat these as indicative, not exact.
+
 Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md).
 
 ## Known Limits
@@ -98,6 +100,7 @@ MAX_REQUEST_BYTES=65536
 MAX_OUTPUT_TOKENS=1024
 RATE_LIMIT_PER_MINUTE=60
 PROVIDER_TIMEOUT_SECONDS=30
+PROVIDER_TOTAL_TIMEOUT_SECONDS=45
 MAX_RETRIES=1
 CACHE_SIMILARITY_THRESHOLD=0.95
 CACHE_TTL_SECONDS=86400

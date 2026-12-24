@@ -93,6 +93,7 @@ async def test_rte_07_circuit_breaker_skips_failing_provider_and_resets() -> Non
             transport=transport,
             candidates_override=candidates,
             redis_client=redis_client,
+            allow_model_switch=True,
         )
         assert primary_calls == 2
         assert backup_calls == 1

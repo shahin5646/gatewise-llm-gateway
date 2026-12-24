@@ -1,5 +1,7 @@
 """Provider adapter with TLS, allowlists, pinned models, retry and timeout caps."""
 
+import asyncio
+import time
 from decimal import Decimal
 from urllib.parse import urlsplit
 
@@ -71,6 +73,7 @@ class AttemptRecord(BaseModel):
     status_code: int | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    may_have_reached_provider: bool = False
 
 
 class ProviderCallResult(BaseModel):
@@ -157,17 +160,24 @@ def max_allowed_model_prices(team: Team) -> tuple[Decimal, Decimal]:
     return max_in, max_out
 
 
-def resolve_provider_candidates(requested_model: str, team: Team) -> list[ProviderSpec]:
-    """Resolve primary spec plus any approved backup specs on team allowlist."""
+def resolve_provider_candidates(
+    requested_model: str,
+    team: Team,
+    *,
+    allow_model_switch: bool = False,
+) -> list[ProviderSpec]:
+    """Resolve primary spec plus approved backup specs on team allowlist."""
     primary = resolve_provider_spec(requested_model, team)
     candidates: list[ProviderSpec] = [primary]
     for candidate_model in team.allowed_models:
         spec = PINNED_MODELS.get(candidate_model)
-        if (
-            spec is not None
-            and spec.provider in team.allowed_providers
-            and spec.pinned_model != primary.pinned_model
-            and all(c.pinned_model != spec.pinned_model for c in candidates)
+        if spec is None or spec.provider not in team.allowed_providers:
+            continue
+        if not allow_model_switch and spec.pinned_model != primary.pinned_model:
+            continue
+        if all(
+            (c.provider, c.pinned_model) != (spec.provider, spec.pinned_model)
+            for c in candidates
         ):
             candidates.append(spec)
     return candidates
@@ -182,12 +192,39 @@ async def _execute_http_attempt(
     spec: ProviderSpec,
     messages: list[dict[str, str]],
     attempt_num: int,
+    *,
+    timeout_seconds: float,
 ) -> tuple[MockProviderResult | None, AttemptRecord, bool]:
     """Run one HTTP attempt. Returns (result, record, should_retry)."""
     try:
         response = await client.post(
             spec.endpoint_url,
             json={"model": spec.pinned_model, "messages": messages},
+            timeout=timeout_seconds,
+        )
+    except (httpx.ConnectTimeout, httpx.PoolTimeout):
+        return (
+            None,
+            AttemptRecord(
+                provider=spec.provider,
+                model=spec.pinned_model,
+                attempt=attempt_num,
+                outcome="timeout",
+                may_have_reached_provider=False,
+            ),
+            True,
+        )
+    except httpx.ConnectError:
+        return (
+            None,
+            AttemptRecord(
+                provider=spec.provider,
+                model=spec.pinned_model,
+                attempt=attempt_num,
+                outcome="connection_error",
+                may_have_reached_provider=False,
+            ),
+            True,
         )
     except httpx.TimeoutException:
         return (
@@ -197,6 +234,7 @@ async def _execute_http_attempt(
                 model=spec.pinned_model,
                 attempt=attempt_num,
                 outcome="timeout",
+                may_have_reached_provider=True,
             ),
             True,
         )
@@ -208,6 +246,7 @@ async def _execute_http_attempt(
                 model=spec.pinned_model,
                 attempt=attempt_num,
                 outcome="connection_error",
+                may_have_reached_provider=True,
             ),
             True,
         )
@@ -237,6 +276,7 @@ async def _execute_http_attempt(
 
     retryable = _is_retryable_status(response.status_code)
     outcome = "retryable_status" if retryable else "non_retryable_status"
+    may_have_reached = response.status_code in {500, 502, 503, 504}
     return (
         None,
         AttemptRecord(
@@ -245,6 +285,7 @@ async def _execute_http_attempt(
             attempt=attempt_num,
             outcome=outcome,
             status_code=response.status_code,
+            may_have_reached_provider=may_have_reached,
         ),
         retryable,
     )
@@ -262,14 +303,23 @@ async def call_provider(
     attempts_out: list[AttemptRecord] | None = None,
     redis_client: Redis | None = None,
     http_client: httpx.AsyncClient | None = None,
+    allow_model_switch: bool = False,
 ) -> ProviderCallResult:
     """Call an allowed provider with circuit breaker, backup failover, and caps."""
     if candidates_override is not None:
-        candidates = candidates_override
+        if allow_model_switch or not candidates_override:
+            candidates = list(candidates_override)
+        else:
+            primary_model = candidates_override[0].pinned_model
+            candidates = [
+                c for c in candidates_override if c.pinned_model == primary_model
+            ]
     elif spec_override is not None:
         candidates = [spec_override]
     else:
-        candidates = resolve_provider_candidates(requested_model, team)
+        candidates = resolve_provider_candidates(
+            requested_model, team, allow_model_switch=allow_model_switch
+        )
 
     attempts: list[AttemptRecord] = attempts_out if attempts_out is not None else []
     max_attempts = 1 + max(0, settings.max_retries)
@@ -298,10 +348,24 @@ async def call_provider(
 
     owns_client = http_client is None or transport is not None
     client: httpx.AsyncClient | None = None
+    deadline = time.monotonic() + settings.provider_total_timeout_seconds
+    candidate_idx = 0
+    no_retry_providers: set[str] = set()
     try:
         for attempt_idx in range(max_attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            while (
+                candidate_idx < len(active_candidates)
+                and active_candidates[candidate_idx].provider in no_retry_providers
+            ):
+                candidate_idx += 1
+            if candidate_idx >= len(active_candidates):
+                break
             attempt_num = attempt_idx + 1
-            spec = active_candidates[min(attempt_idx, len(active_candidates) - 1)]
+            spec = active_candidates[candidate_idx]
+            attempt_timeout = min(settings.provider_timeout_seconds, remaining)
 
             if (
                 spec.provider in {"mock", "mock-backup"}
@@ -327,6 +391,8 @@ async def call_provider(
                             failure_threshold=settings.circuit_breaker_failure_threshold,
                             cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
                         )
+                        if candidate_idx + 1 < len(active_candidates):
+                            candidate_idx += 1
                         continue
                     raise
                 await record_provider_success(redis_client, spec.provider)
@@ -354,20 +420,61 @@ async def call_provider(
                     else http_client
                 )
             assert client is not None
-            result, record, should_retry = await _execute_http_attempt(
-                client, spec, messages, attempt_num
-            )
-            attempts.append(record)
-            if result is not None:
-                await record_provider_success(redis_client, spec.provider)
-                return ProviderCallResult(result=result, attempts=attempts)
-            if should_retry:
+            try:
+                result, record, should_retry = await asyncio.wait_for(
+                    _execute_http_attempt(
+                        client,
+                        spec,
+                        messages,
+                        attempt_num,
+                        timeout_seconds=attempt_timeout,
+                    ),
+                    timeout=attempt_timeout,
+                )
+            except TimeoutError:
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome="timeout",
+                        may_have_reached_provider=True,
+                    )
+                )
                 await record_provider_failure(
                     redis_client,
                     spec.provider,
                     failure_threshold=settings.circuit_breaker_failure_threshold,
                     cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
                 )
+                if deadline - time.monotonic() <= 0 or attempt_timeout >= remaining:
+                    break
+                if candidate_idx + 1 < len(active_candidates):
+                    candidate_idx += 1
+                continue
+            attempts.append(record)
+            if result is not None:
+                await record_provider_success(redis_client, spec.provider)
+                return ProviderCallResult(result=result, attempts=attempts)
+            if record.status_code in {401, 403, 404}:
+                if record.status_code in {401, 403}:
+                    await record_provider_failure(
+                        redis_client,
+                        spec.provider,
+                        failure_threshold=settings.circuit_breaker_failure_threshold,
+                        cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                    )
+                no_retry_providers.add(spec.provider)
+                candidate_idx += 1
+            elif should_retry:
+                await record_provider_failure(
+                    redis_client,
+                    spec.provider,
+                    failure_threshold=settings.circuit_breaker_failure_threshold,
+                    cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                )
+                if candidate_idx + 1 < len(active_candidates):
+                    candidate_idx += 1
             else:
                 break
     finally:

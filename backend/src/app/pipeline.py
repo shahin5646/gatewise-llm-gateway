@@ -102,6 +102,19 @@ class ChatCompletionResponse(BaseModel):
     usage: ChatUsage
 
 
+def _with_unknown_attempt_charges(
+    billed_bdt: Decimal,
+    single_attempt_bdt: Decimal,
+    reserved_bdt: Decimal,
+    attempts: list[AttemptRecord],
+) -> Decimal:
+    """Add 1 attempt's estimate per unknown-usage attempt, capped at reservation."""
+    unknown_attempts = sum(1 for a in attempts if a.may_have_reached_provider)
+    if unknown_attempts <= 0:
+        return billed_bdt
+    return min(reserved_bdt, billed_bdt + single_attempt_bdt * unknown_attempts)
+
+
 def _extract_text_messages(
     payload: ChatCompletionRequest,
 ) -> list[dict[str, str]]:
@@ -313,6 +326,7 @@ async def run_chat_pipeline(
                     attempts_out=attempts,
                     redis_client=active_redis,
                     http_client=http_client,
+                    allow_model_switch=(payload.model == "auto"),
                 )
                 result = provider_call.result
                 prompt_tokens = result.prompt_tokens
@@ -369,6 +383,12 @@ async def run_chat_pipeline(
                         input_usd_per_1m=p_in,
                         output_usd_per_1m=p_out,
                     )
+                    failure_cost = _with_unknown_attempt_charges(
+                        failure_cost,
+                        single_attempt_bdt,
+                        reservation.reserved_bdt,
+                        attempts,
+                    )
                 elif provider_called:
                     failure_cost = reservation.reserved_bdt
                 else:
@@ -386,6 +406,12 @@ async def run_chat_pipeline(
                 settings.usd_to_bdt_rate,
                 input_usd_per_1m=p_in,
                 output_usd_per_1m=p_out,
+            )
+            billed_bdt = _with_unknown_attempt_charges(
+                billed_bdt,
+                single_attempt_bdt,
+                reservation.reserved_bdt,
+                attempts,
             )
             cost_bdt = billed_bdt
             pending_settlement = (reservation, billed_bdt)
