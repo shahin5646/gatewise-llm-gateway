@@ -11,14 +11,14 @@ This document describes what the Gatewise LLM gateway blocks today, what calling
 ## 2. What the Gateway Blocks
 
 - **Access, Quotas, and Routing (`ACC-01`..`ACC-12`, `RTE-01`..`RTE-08`):**
-  - Rejects missing/invalid/revoked API keys (`401`), expired/over-budget teams (`402`), per-minute rate limit violations (`429`), oversized bodies (`413`), and disallowed models or providers (`403`).
+  - Rejects missing/invalid/revoked API keys (`401`), over-budget teams (`402`), per-minute rate limit violations (`429`), oversized bodies (`413`), and disallowed models or providers (`400`).
   - Fails closed (`503 check_unavailable`) when Redis, PostgreSQL, or safety checks are unavailable (`FAIL-01`).
 - **Personal Data Masking (`PII-01`..`PII-10`):**
-  - Masks Bangladeshi phone numbers, emails, unlabelled 13/17-digit NIDs, and labelled 10-digit NIDs with deterministic placeholders before provider calls, caching, or logging.
+  - Masks Bangladeshi phone numbers, emails, labelled 8–17 digit account numbers, 12-digit Rocket numbers, unlabelled 13/17-digit NIDs, and labelled 10-digit NIDs with per-request random-tag placeholders before provider calls, caching, or logging.
   - Preserves amounts and labelled transaction/reference IDs.
   - Masks newly generated PII in model replies and rejects broken or unknown placeholders (`502 bad_reply`).
 - **Input Injection Filter (`INJ-01`..`INJ-04`):**
-  - Pattern-based checks across English, Bangla, and Banglish reject matching prompt-override, system-prompt-extraction, and role-hijack patterns (`400 prompt_injection`).
+  - Pattern-based checks across English, Bangla, and Banglish reject clear-attack patterns (`403 injection_blocked`) and flag uncertain role-shift patterns.
 - **Output Guards (`REP-01`..`REP-03`):**
   - Rejects empty or truncated replies (`finish_reason="length"`).
   - Injects a per-request random hex canary into the system message at provider-call time and rejects replies containing that hex string even with spaces or dashes inserted (`502 bad_reply`).
@@ -39,4 +39,4 @@ This document describes what the Gatewise LLM gateway blocks today, what calling
 - **Pattern-Based Injection Limits:** Regex/phrase injection checks miss paraphrased, novel, or obfuscated attacks. On the held-out safety set, baseline rules missed `30 of 30` attacks before improvements, and in the 40-call live Groq evaluation (`dev.jsonl` + `link_attacks.jsonl`), the input filter blocked `34 of 40` offline (`0` of `4` link attacks). Both the dev and held-out safety test sets were **AI-written**.
 - **Pattern-Based PII Limits:** Masking does not detect free-form names, street addresses, or unlabelled 10-digit NIDs; it missed PII in `3 of 30` AI-written held-out cases.
 - **Under-Reserved Hidden Prompt Tokens:** The `200`-token input overhead for Groq is a heuristic based on one live call. If a provider bills more hidden tokens than reserved, Gatewise records the real cost and logs a warning, so a team near its budget cap can still exceed its limit.
-- **Mock-Tested Paths:** Live failover to a backup provider and multi-provider production traffic have not been tested end-to-end against real paid providers; failover and concurrency guarantees rely on mock/local-DB tests.
+- **Mock-Tested Paths:** Aside from one live closed-port failover to Groq, multi-provider production failover across real paid providers has not been tested end-to-end; failover and concurrency guarantees rely on mock/local-DB tests.

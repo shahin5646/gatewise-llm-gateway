@@ -50,7 +50,7 @@ The provider must see placeholders instead of the number and the NID. The amount
 ## Constraints
 
 - Budgets reset in Dhaka time.
-- Replies are not streamed yet.
+- SSE streaming (`stream: true`) is supported with rolling safety buffering (or full buffering for JSON and approved-number checks).
 - Images, files and tool calls are not accepted yet.
 - Legal duties must be checked before any real use (see `rules.md`, "Before any real use").
 
@@ -64,4 +64,4 @@ The provider must see placeholders instead of the number and the NID. The amount
 
 ## Success measures
 
-Targets are TBD and must be set before testing (TEST-05): masking misses, wrong cache hits, added delay, error rate. Also report cost saved on a fixed workload, stating how often it repeats.
+Pass marks are set in `docs/rules.md` (TEST-05): masking misses, wrong cache hits, added delay, error rate. Also report cost saved on a fixed workload, stating how often it repeats.

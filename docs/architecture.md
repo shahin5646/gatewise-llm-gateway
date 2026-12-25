@@ -10,7 +10,7 @@
 | PostgreSQL | Teams, apps, key hashes, budgets, prices, request log | 1 |
 | Redis | Rate limits, running request IDs | 1 |
 | Mock provider | Fake replies and failures for tests | 1 |
-| Qdrant and a local embedding model | Semantic cache | 2 |
+| Qdrant and local hash vectors (`embed_text_local`) | Opt-in normalized cache | 2 |
 | Injection checker | Rules first; any model-based check is TBD | 2 |
 | Grafana | Dashboard | 3 |
 
@@ -20,11 +20,11 @@
 
 Extra request headers: `X-Request-ID` (ACC-09) and `X-Cache-Safe: true` (CAC-01, default off).
 
-`model` is `auto` or a named model (RTE-08). `stream: true` is rejected (FAIL-05).
+`model` is `auto` or a named model (RTE-08). `stream: true` returns SSE events checked by a rolling safety buffer (or full buffering when `response_format` JSON or `enforce_approved_numbers` is active) (FAIL-05).
 
 | Status | Code | Meaning |
 |---|---|---|
-| 400 | `unsupported_content` | Image, file, tool call or streaming |
+| 400 | `unsupported_content` | Image, file or tool call |
 | 400 | `secret_detected` | Card number, or labelled PIN, OTP or password |
 | 400 | `model_not_allowed` | Named model not on the team's list |
 | 400 | `invalid_request` | Malformed JSON or failed request validation |
@@ -38,6 +38,7 @@ Extra request headers: `X-Request-ID` (ACC-09) and `X-Cache-Safe: true` (CAC-01,
 | 429 | `rate_limited` | With `Retry-After` |
 | 500 | `internal_error` | Unexpected server error |
 | 502 | `bad_reply` | Reply failed a check |
+| 502 | `unapproved_figure` | Reply contained a figure outside `approved_numbers` |
 | 503 | `providers_unavailable` | Every allowed provider failed |
 | 503 | `check_unavailable` | A required safety check or store is down |
 
@@ -53,7 +54,7 @@ Run over every text field, including system prompts and history (PII-01).
 
 1. Normalise a copy for matching: Bangla digits to Latin. Keep a position map so the original text is what gets replaced.
 2. Reject secrets first (PII-04). Card numbers need a length and checksum (Luhn) match.
-3. Mask email, then mobile, then NID.
+3. Mask email, then labelled account, then 12-digit Rocket, then mobile, then NID.
 4. Replace with a placeholder carrying a random per-request tag, such as `<<PHONE_k3f9_1>>` (PII-06).
 5. Keep the mapping in a local variable for that request only (PII-05).
 
@@ -61,7 +62,7 @@ Run over every text field, including system prompts and history (PII-01).
 
 - `8801XXXXXXXXX` is 13 digits, the same length as one NID form. Match mobile numbers first.
 - A 10-digit amount or transaction ID looks like an NID. Use nearby words (`NID`, `জাতীয় পরিচয়পত্র`, `TK`, `৳`, `TrxID`) and test both directions (PII-02, PII-03). The policy for a bare 10-digit number with no context is TBD.
-- Names, addresses, account numbers, TINs, and bare 10-digit NIDs without context are not masked (PII-10).
+- Names, addresses, unlabelled account numbers (outside phone, 12-digit Rocket, or 13/17-digit NID patterns), TINs, and bare 10-digit NIDs without context are not masked (PII-10).
 
 ## 5. Budget
 
@@ -80,13 +81,13 @@ Used only when all are true: the app marked the request safe (CAC-01) and nothin
 
 **Must match exactly:** team, app, system prompt, history, requested model, settings (CAC-02, CAC-04), plus the numbers, dates and negations found in the message (CAC-05).
 
-**Then by similarity:** the last user message against a strict threshold, TBD (CAC-06).
+**Then by similarity:** the last user message using `embed_text_local` hash vectors against threshold `0.95` (`CACHE_SIMILARITY_THRESHOLD`) (CAC-06).
 
 Store only replies that passed the checks, with an expiry (CAC-07). If Qdrant or the embedding model fails, continue without the cache (FAIL-02).
 
 ## 7. Routing and failover (stage 2)
 
-For `auto`: a simple, readable rule decides cheap or strong, and unsure means strong (RTE-05). The rule's signals are TBD; measure it on the test set before trying anything cleverer.
+For `auto`: `route_model` chooses `strong_model` when `injection_verdict != "clean"`, `require_json` is true, `len(messages) > 2`, total message characters exceed `240`, or EN/BN/Banglish complexity terms match (`_COMPLEX_SIGNAL_RE`); otherwise it uses `cheap_model` (RTE-05).
 
 On failure or timeout: the next provider on the team's allowed list, within the retry cap (RTE-01, RTE-03, RTE-04). Every attempt is logged (LOG-03). Embedding and checker calls follow the same controls (RTE-02).
 
@@ -103,13 +104,15 @@ Check user input and document text (INJ-01). Start with written patterns in Engl
 
 | Table | Holds |
 |---|---|
-| `teams` | name, allowed providers, budget limit |
-| `apps` | team, rate limit |
+| `teams` | name, allowed providers, allowed models, budget limit |
+| `apps` | team, name, allowed domains, approved-number settings |
 | `api_keys` | app, hash, revoked time |
 | `budget_periods` | team, period, spent, reserved |
-| `prices` | model, price, valid from |
-| `request_log` | team, app, model, tokens, time, cost, rate used, cache status, reject reason |
-| `attempts` | request, provider, outcome, tokens |
+| `budget_reservations` | team, period, request ID, reserved amount, status |
+| `request_logs` | team, app, model, tokens, latency, cost, prices, rate used, cache status, injection status, status code, reject reason |
+| `provider_attempts` | request, provider, model, attempt, outcome, status code, tokens |
+| `audit_logs` | admin action, target, non-secret detail |
+| `alert_events` | fired alert type and scope key |
 
 No table stores prompt or reply text (LOG-02). The semantic cache does store replies; restrict access to it (PII-08).
 
@@ -132,4 +135,4 @@ No table stores prompt or reply text (LOG-02). The semantic cache does store rep
 | D3 | Hedged requests (they can double cost) | Not built |
 | D4 | Consistent hashing across cache nodes | Not built; one Qdrant node |
 | D5 | What to do with a bare 10-digit number | TBD |
-| D6 | Which real and local models | Mock provider only |
+| D6 | Which real and local models | `mock`/`mock-backup` plus `groq` (`openai/gpt-oss-20b`) and `openai` HTTP config; Anthropic, Gemini, and local models not built |

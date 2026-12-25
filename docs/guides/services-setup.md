@@ -3,13 +3,12 @@
 Needs Docker with Compose.
 
 ```bash
-export POSTGRES_PASSWORD='choose-a-local-password'
-docker compose up -d postgres redis                  # stage 1
-docker compose --profile stage2 up -d                # adds Qdrant
-docker compose --profile stage3 up -d                # adds Grafana
+docker compose up -d postgres redis                  # core DB + Redis
+docker compose up -d postgres redis qdrant           # adds Qdrant for semantic cache
+docker compose --profile stage3 up -d grafana        # adds Grafana
 docker compose ps
 ```
 
-Ports are open only on your own machine. Image tags in `docker-compose.yml` have not been run or checked for updates: check and pin them during initial setup.
+Ports are open only on `127.0.0.1`. Image tags in `docker-compose.yml` are pinned (`postgres:17`, `redis:7.4.2`, `qdrant/qdrant:v1.15.1`, `grafana/grafana:12.1.0`).
 
 Compose also reads `POSTGRES_PASSWORD` from a `.env` file next to `docker-compose.yml`. That file is gitignored.
