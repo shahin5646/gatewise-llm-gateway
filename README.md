@@ -8,13 +8,14 @@ A FastAPI LLM gateway that sits between internal apps and AI providers to mask p
 
 ## What It Solves
 
-Teams calling LLM providers directly can accidentally send customer mobile numbers, NIDs, and emails to external APIs. Without one central gateway, no team has an enforced monthly spending cap in BDT and a single provider outage breaks features. Gatewise routes every request through one OpenAI-compatible endpoint that applies the same privacy, budget, failover, and logging rules.
+Teams calling LLM providers directly can accidentally send customer mobile numbers, NIDs, and emails to external APIs. Without one central gateway, teams have no enforced monthly BDT spending caps and a single provider outage breaks features. Gatewise routes every request through one OpenAI-compatible endpoint that applies the same privacy, budget, failover, and logging rules.
 
 ## Highlights
 
 - **PII masking across EN/BN/Banglish:** `0 of 30` PII misses on [dev.jsonl](backend/evals/dev.jsonl) and `3 of 30` on a private held-out set ([masker.py](backend/src/app/masking/masker.py), [eval-results.md](docs/eval-results.md)).
 - **Atomic BDT budgets (`mock`):** `4`-worker race test under a `0.103000 BDT` cap returned `4` `200`s and `46` `402`s with `spent_bdt = 0.002000` ([service.py](backend/src/app/budget/service.py), [test_budget_race_4w.py](loadtests/test_budget_race_4w.py)).
 - **Fail-closed outages & open cache:** PostgreSQL outages in auth/budget return `503 check_unavailable` ([test_fail_03_safe_errors.py](backend/tests/test_fail_03_safe_errors.py)), Redis stop/restart returns `503` then recovers to `200` ([test_redis_restart.py](loadtests/test_redis_restart.py)), and Qdrant cache failures degrade open.
+- **Failover, circuit breakers & SSE checks:** Pre-first-byte failover, Redis circuit breakers, and rolling-buffer stream checks pass with mock providers ([test_rte_07_circuit_breaker.py](backend/tests/test_rte_07_circuit_breaker.py), [test_fail_05_streaming.py](backend/tests/test_fail_05_streaming.py)).
 - **Multi-team throughput (`mock`):** `345.88 req/s` (`p95 = 36.35 ms`) across `5` teams / `4` workers, while `1` team misses `100 ms` at `120.56 ms` ([load-test-report.md](docs/load-test-report.md)).
 - **CI suite (`mock` + local containers):** `168` automated tests, `ruff`, and `pyright` pass in GitHub Actions with no live provider calls ([ci.yml](.github/workflows/ci.yml)).
 
@@ -32,7 +33,7 @@ flowchart TD
     Mask --> Reserve["5. Atomic BDT budget reserve"]
     Reserve --> Inj["6. Pattern injection check"]
     Inj --> Cache{"7. Qdrant hash cache hit?"}
-    Cache -- Hit --> CachedLinks["8a. Cached reply domain check"]
+    Cache -- Hit --> CachedLinks["8a. Cached reply domain & figure checks"]
     CachedLinks --> SettleLog["13. Log + settle (1 COMMIT)"]
     Cache -- Miss --> Route["8b. Route (auto or explicit)"]
     Route --> Provider["9. Canary + provider + failover"]
@@ -70,13 +71,17 @@ flowchart TD
 
 Requires Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Docker.
 
-1. Copy `.env.example` to `.env` and `backend/.env.example` to `backend/.env`, replacing every `change-me-*` password/token placeholder (keep `127.0.0.1` in `backend/.env`).
-2. Start the stack and send a `mock-model` request (PowerShell):
+1. Copy `.env.example` to `.env` and `backend/.env.example` to `backend/.env`:
+   - Replace every `change-me-*` placeholder (`POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `QDRANT_API_KEY`, `ADMIN_TOKEN`, plus `GRAFANA_ADMIN_PASSWORD` and `DASHBOARD_DB_PASSWORD` in `.env` for Grafana).
+   - Keep `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, and `QDRANT_API_KEY` matching between `.env` and `backend/.env`, and keep `127.0.0.1` in `backend/.env`.
+   - Set `USD_TO_BDT_RATE` in `backend/.env` (for example `124.96`; verify the exchange rate before real use).
+2. Start the stack, wait for `/health`, and send a `mock-model` request using your own `ADMIN_TOKEN` (PowerShell):
 
 ```powershell
 docker compose up -d --build
+while ($true) { try { if ((Invoke-WebRequest -Uri "http://127.0.0.1:8000/health" -UseBasicParsing).StatusCode -eq 200) { break } } catch {}; Start-Sleep 2 }
 
-$admin = @{ Authorization = "Bearer change-me-to-a-long-random-value" }
+$admin = @{ Authorization = "Bearer <your-ADMIN_TOKEN>" }
 $team = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/admin/teams" `
   -Headers $admin -ContentType "application/json" `
   -Body '{"name":"demo-team","budget_limit_bdt":"500.000000","allowed_providers":["mock"],"allowed_models":["mock-model"]}'
@@ -104,7 +109,21 @@ Example `200` response (observed against the local `mock-model` stack):
 }
 ```
 
-*Not verified on a fresh clone in this pass: cold `docker compose up -d --build` from an empty database volume or the Grafana `--profile stage3` dashboard setup.*
+3. Start Grafana (`admin` / your `GRAFANA_ADMIN_PASSWORD`, using `DASHBOARD_DB_PASSWORD` from `.env`):
+
+```powershell
+docker compose --profile stage3 up -d grafana
+```
+
+Open `http://127.0.0.1:3000` (see [dashboard-setup.md](docs/guides/dashboard-setup.md)).
+
+4. Run the full test suite locally (with PostgreSQL, Redis, and Qdrant running on `127.0.0.1`):
+
+```powershell
+cd backend
+uv sync
+uv run python scripts/check.py
+```
 
 ## Limitations and Future Work
 
