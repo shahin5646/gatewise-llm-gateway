@@ -4,6 +4,8 @@
 
 A FastAPI LLM gateway that sits between internal apps and AI providers to mask personal data, enforce monthly BDT budgets, route across providers, and log metadata-only usage.
 
+Python 3.12 · FastAPI · PostgreSQL · Redis · Qdrant · Grafana · Docker · k6
+
 [Demo video](https://drive.google.com/file/d/14uyK8uNOcPTZZa0mz-9fxDQ1-_buDkgf/view?usp=sharing) — Built for **Kolpona Pay**, a fictional Bangladeshi fintech; all customer scenarios, keys, and test data are made up.
 
 ## What It Solves
@@ -12,11 +14,11 @@ Teams calling LLM providers directly can accidentally send customer mobile numbe
 
 ## Highlights
 
-- **PII masking across EN/BN/Banglish:** `0 of 30` PII misses on [dev.jsonl](backend/evals/dev.jsonl) and `3 of 30` on a private held-out set ([masker.py](backend/src/app/masking/masker.py), [eval-results.md](docs/eval-results.md)).
+- **PII masking across EN/BN/Banglish:** `0 of 30` PII misses on the development set ([dev.jsonl](backend/evals/dev.jsonl)) and `3 of 30` on an AI-written, private held-out set ([eval-results.md](docs/eval-results.md)).
 - **Atomic BDT budgets (`mock`):** `4`-worker race test under a `0.103000 BDT` cap returned `4` `200`s and `46` `402`s with `spent_bdt = 0.002000` ([service.py](backend/src/app/budget/service.py), [test_budget_race_4w.py](loadtests/test_budget_race_4w.py)).
-- **Fail-closed outages & open cache:** PostgreSQL outages in auth/budget return `503 check_unavailable` ([test_fail_03_safe_errors.py](backend/tests/test_fail_03_safe_errors.py)), Redis stop/restart returns `503` then recovers to `200` ([test_redis_restart.py](loadtests/test_redis_restart.py)), and Qdrant cache failures degrade open.
+- **Fail-closed outages & open cache:** PostgreSQL outages in auth/budget return `503 check_unavailable` ([test_fail_03_safe_errors.py](backend/tests/test_fail_03_safe_errors.py)), Redis stop/restart returns `503` then recovers to `200` ([test_redis_restart.py](loadtests/test_redis_restart.py)), and if the cache fails, the request goes to the provider.
 - **Failover, circuit breakers & SSE checks:** Pre-first-byte failover, Redis circuit breakers, and rolling-buffer stream checks pass with mock providers ([test_rte_07_circuit_breaker.py](backend/tests/test_rte_07_circuit_breaker.py), [test_fail_05_streaming.py](backend/tests/test_fail_05_streaming.py)).
-- **Multi-team throughput (`mock`):** `345.88 req/s` (`p95 = 36.35 ms`) across `5` teams / `4` workers, while `1` team misses `100 ms` at `120.56 ms` ([load-test-report.md](docs/load-test-report.md)).
+- **Multi-team throughput (`gateway only, mock provider, local laptop`):** `345.88 req/s` (`p95 = 36.35 ms`) across `5` teams / `4` workers, while `1` team misses `100 ms` at `120.56 ms` ([load-test-report.md](docs/load-test-report.md)).
 - **CI suite (`mock` + local containers):** `168` automated tests, `ruff`, and `pyright` pass in GitHub Actions with no live provider calls ([ci.yml](.github/workflows/ci.yml)).
 
 ![Grafana dashboard](docs/images/dashboard.png)
@@ -51,10 +53,10 @@ flowchart TD
 | Choice | Reason | Trade-off |
 | --- | --- | --- |
 | Reserve budget before provider call ([DR-1](docs/decisions.md)) | Prevent concurrent requests from overspending monthly caps | Single-team `10`-VU load serializes on `budget_periods` (`120.56 ms` `p95`) |
-| Fail closed on stores/checks, open on cache ([DR-2](docs/decisions.md)) | Never leak PII or bypass budgets when DB/Redis fail | Redis or PostgreSQL outage blocks gateway traffic with `503` |
+| Fail closed on stores/checks, open on cache ([DR-2](docs/decisions.md)) | Refuse requests rather than skip a required check | Redis or PostgreSQL outage blocks gateway traffic with `503` |
 | Conservative billing on unknown-usage errors ([DR-3](docs/decisions.md)) | Avoid silent budget leaks on timeouts or `500`–`504` | May over-charge up to the reservation if an upstream `5xx` did not bill |
-| Qdrant `blake2b` hash vectors at `0.95` ([DR-4](docs/decisions.md)) | Zero wrong hits on tested near-misses; no embedding cost | No paraphrase recall (`0/18` vs `0` wrong hits; `multilingual-e5-small` had `3–12`) |
-| Per-request hex canary + `allowed_domains` ([DR-5](docs/decisions.md)) | Second line of defense when input rules miss attacks | Strict domain/length checks rejected `11/18` replies at `max_tokens=200` |
+| Qdrant `blake2b` hash vectors at `0.95` ([DR-4](docs/decisions.md)) | Zero wrong hits on tested near-misses; no embedding cost | Matched `0` of `18` paraphrases; `0` wrong matches on `18` near-misses |
+| Per-request hex canary + `allowed_domains` ([DR-5](docs/decisions.md)) | Second line of defense when input rules miss attacks | Reworded system-prompt leaks can get past the exact-match canary |
 
 ## Measured Results
 
@@ -62,7 +64,7 @@ flowchart TD
 | --- | --- | --- | --- |
 | `mock` load (`4` workers, `5` teams) | `k6`, `10` VUs, commit `46c54a7` (before `pool_pre_ping=True`) | `345.88 req/s`, `p95 = 36.35 ms`, `0.00%` errors | [load-test-report.md](docs/load-test-report.md) |
 | `mock` load (`4` workers, `1` team) | `k6`, `10` VUs, commit `46c54a7` (before `pool_pre_ping=True`) | `157.00 req/s`, `p95 = 120.56 ms` (misses `100 ms`) | [load-test-report.md](docs/load-test-report.md) |
-| `real` Groq (`openai/gpt-oss-20b`) | 25 Dec 2026, `18` prompts, `max_tokens=200`, `MAX_RETRIES=0` | `7/18` `200 OK` (`p50 = 485 ms`); `11/18` `502 bad_reply` at `200`-token cap | [eval-results.md](docs/eval-results.md) |
+| `real` Groq (`openai/gpt-oss-20b`) | 25 Dec 2026, `18` prompts, `max_tokens=200`, `MAX_RETRIES=0` | `7/18` `200 OK` (`p50 = 485 ms`); `11/18` `502 bad_reply` (truncation at `200` tokens is the likely, unconfirmed cause) | [eval-results.md](docs/eval-results.md) |
 | `real` Groq failover & SSE | 25 Dec 2026, closed primary `127.0.0.1:19999` -> Groq | `1` failover `200 OK` (`2858 ms`); `1` SSE stream `200 OK` (`0.002137 BDT`) | [eval-results.md](docs/eval-results.md) |
 | `offline` injection rules vs. ONNX | Held-out `30` attacks (`eval_safety.py`) | Regex rules: **`0/30`** caught; ONNX (`0.85`): **`11/30`** (`0/30` harmless blocked) | [eval-results.md](docs/eval-results.md) |
 | `offline` cache embedders | `36` pairs (`18` paraphrases, `18` near-misses) | `embed_text_local` (`0.95`): `0/18` paraphrases, `0/18` wrong hits | [eval-results.md](docs/eval-results.md) |
