@@ -152,6 +152,12 @@ def test_cac_05_cache_normalization_variants_and_near_misses() -> None:
         ("Ratio is 1/2.", "Ratio is 12."),
         ("অনুপাত ১/২।", "অনুপাত ১২।"),
         ("Limit on 2026-12-24.", "Limit on 2026-12-25."),
+        ("Balance change is -$500.", "Balance change is $500."),
+        ("Balance change is -৳500.", "Balance change is ৳500."),
+        ("Balance change is \u2212₹500.", "Balance change is ₹500."),
+        ("Balance change is ৳-500.", "Balance change is ৳500."),
+        ("ব্যালেন্স পরিবর্তন -৳৫০০।", "ব্যালেন্স পরিবর্তন ৳৫০০।"),
+        ("ব্যালেন্স পরিবর্তন ৳-৫০০।", "ব্যালেন্স পরিবর্তন ৳৫০০।"),
     ):
         hits = build_guard_signature(q1) == build_guard_signature(q2) and (
             _cosine(q1, q2) >= 0.95
