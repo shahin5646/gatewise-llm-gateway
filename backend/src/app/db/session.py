@@ -19,6 +19,7 @@ def build_async_engine(database_url: str) -> AsyncEngine:
         normalize_database_url(database_url),
         pool_size=10,
         max_overflow=40,
+        pool_pre_ping=True,
     )
 
 
