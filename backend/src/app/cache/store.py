@@ -28,11 +28,12 @@ from qdrant_client.models import (
 
 from app.config import Settings
 
-CACHE_COLLECTION = "gatewise_semantic_cache_v3"
+CACHE_COLLECTION = "gatewise_semantic_cache_v4"
 VECTOR_SIZE = 64
 
 _BANGLA_TO_ASCII = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
-_NUMBER_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_UNICODE_MINUS_RE = re.compile(r"[\u2212\u2010-\u2014]")
+_NUMBER_RE = re.compile(r"(?:[+-]|[$₹৳]\s*)?\d+(?:,\d{2,3})*(?:\.\d+)?%?")
 _DATE_RE = re.compile(
     r"\b(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b|"
     r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|"
@@ -94,7 +95,10 @@ def build_context_hash(
 def build_guard_signature(text: str) -> str:
     """Extract normalized numbers, dates, and EN/BN/Banglish negations (CAC-05)."""
     normalized = unicodedata.normalize("NFKC", text).translate(_BANGLA_TO_ASCII)
-    numbers = [m.replace(",", "") for m in _NUMBER_RE.findall(normalized)]
+    normalized = _UNICODE_MINUS_RE.sub("-", normalized)
+    numbers = [
+        re.sub(r"\s+", "", m.replace(",", "")) for m in _NUMBER_RE.findall(normalized)
+    ]
     dates = [m.lower() for m in _DATE_RE.findall(normalized)]
     negations = (
         [m.lower() for m in _EN_NEG_RE.findall(normalized)]
@@ -108,12 +112,19 @@ def build_guard_signature(text: str) -> str:
 
 _ZERO_WIDTH_CACHE_RE = re.compile(r"[\u200b-\u200d\ufeff\u2060]")
 _NUMERIC_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
-_CACHE_PUNCT_RE = re.compile(r"\.(?!\d)|(?<!\d)\.|[^\w\u0980-\u09FF.%]+")
+_CACHE_PUNCT_RE = re.compile(
+    r"\.(?!\d)|(?<!\d)\.|"
+    r"(?<![\w\u0980-\u09FF\d])[+-](?!\d)|"
+    r"(?<=[\w\u0980-\u09FF])[+-](?=[\w\u0980-\u09FF])|"
+    r"(?<!\d)/|/(?!\d)|"
+    r"[^\w\u0980-\u09FF.%$₹৳+/-]+"
+)
 
 
 def _normalize_cache_text(text: str) -> str:
     """Normalize Unicode, Bangla digits, numeric commas, punctuation, and spacing."""
     cleaned = unicodedata.normalize("NFKC", text).translate(_BANGLA_TO_ASCII)
+    cleaned = _UNICODE_MINUS_RE.sub("-", cleaned)
     cleaned = _ZERO_WIDTH_CACHE_RE.sub("", cleaned).lower()
     cleaned = _NUMERIC_COMMA_RE.sub("", cleaned)
     cleaned = _CACHE_PUNCT_RE.sub(" ", cleaned)

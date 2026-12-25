@@ -14,7 +14,7 @@ All company details, customer scenarios, and test data in this repository are ma
 - **Multi-team throughput (`mock`):** `345.88 req/s`, `p95 = 36.35 ms` (`4` workers, `10` VUs, `5` teams, `0.00%` errors); `1` team misses `100 ms` (`120.56 ms`) due to `budget_periods` row locking ([load-test-report.md](docs/load-test-report.md)).
 - **Live Groq & real failover (`real`):** On 25 Dec 2026 against `openai/gpt-oss-20b`, `7 of 18` multilingual prompts returned `200 OK` (`p50 = 485 ms`; all `11` `502 bad_reply` failures used the full `200`-token test limit, so truncation is the likely cause, unconfirmed), and `1` closed-port primary failed over to Groq in `provider_attempts` (`200 OK`, `2858 ms`).
 - **Multilingual PII & injection limits (`mock` / eval):** `0 of 30` PII misses on [dev.jsonl](backend/evals/dev.jsonl) and `3 of 30` on the AI-written private held-out set; regex injection rules caught **`0 of 30`** held-out attacks (`11 of 30` caught with ONNX `prompt-injection-guard-small` at `0.85`: `8/10` EN, `1/10` BN, `2/10` Banglish, `0/30` harmless blocked); `untrusted_documents` framing, canary hex, and `allowed_domains` checked.
-- **CI & tests (`mock` + local containers):** `158` automated tests, `ruff`, and `pyright` pass in GitHub Actions on every push with no live provider calls.
+- **CI & tests (`mock` + local containers):** `159` automated tests, `ruff`, and `pyright` pass in GitHub Actions on every push with no live provider calls.
 
 > **Test scope:** Automated tests and load benchmarks use the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs; live runs used Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`). No cost savings or answer quality claims are made.
 

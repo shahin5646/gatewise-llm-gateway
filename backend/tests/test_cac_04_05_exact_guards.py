@@ -136,16 +136,27 @@ def test_cac_05_cache_normalization_variants_and_near_misses() -> None:
         assert build_guard_signature(q1) == build_guard_signature(q2)
         assert _cosine(q1, q2) >= 0.95
 
-    # Different numbers/negations/products still fail either guard or threshold.
+    # Different numbers/negations/products/signs/currencies/separators must not hit.
     for q1, q2 in (
         ("Daily limit is 5,000 BDT.", "Daily limit is 25,000 BDT."),
         ("What is the send money fee?", "What is the cash-out fee?"),
         ("সেন্ড মানি চার্জ কত?", "ক্যাশ আউট চার্জ কত?"),
+        ("Fee is 5.5%.", "Fee is 55%."),
+        ("Balance change is -500.", "Balance change is 500."),
+        ("Balance change is \u2212500.", "Balance change is 500."),
+        ("Adjustment is +5 BDT.", "Adjustment is -5 BDT."),
+        ("Charge is $100.", "Charge is 100."),
+        ("Charge is ₹100.", "Charge is ৳100."),
+        ("Processing takes 5-10 minutes.", "Processing takes 510 minutes."),
+        ("সময় লাগে ৫-১০ মিনিট।", "সময় লাগে ৫১০ মিনিট।"),
+        ("Ratio is 1/2.", "Ratio is 12."),
+        ("অনুপাত ১/২।", "অনুপাত ১২।"),
+        ("Limit on 2026-12-24.", "Limit on 2026-12-25."),
     ):
         hits = build_guard_signature(q1) == build_guard_signature(q2) and (
             _cosine(q1, q2) >= 0.95
         )
-        assert not hits
+        assert not hits, f"Unexpected cache hit between {q1!r} and {q2!r}"
 
 
 @pytest.mark.integration
