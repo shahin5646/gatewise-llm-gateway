@@ -10,9 +10,20 @@
       "title": "Spend (BDT vs Budget)",
       "type": "table",
       "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "team_name" },
+            "properties": [
+              { "id": "custom.width", "value": 240 }
+            ]
+          }
+        ]
+      },
       "targets": [
         {
-          "rawSql": "SELECT team_name, period_key, spent_bdt, reserved_bdt, budget_limit_bdt FROM v_dashboard_spend ORDER BY period_key DESC, team_name;",
+          "rawSql": "SELECT s.team_name, s.period_key, s.spent_bdt, s.reserved_bdt, s.budget_limit_bdt FROM v_dashboard_spend s WHERE EXISTS (SELECT 1 FROM v_dashboard_usage u WHERE u.team_id = s.team_id AND $__timeFilter(u.created_at)) ORDER BY s.period_key DESC, s.team_name;",
           "format": "table"
         }
       ]
@@ -24,7 +35,7 @@
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "targets": [
         {
-          "rawSql": "SELECT model, COUNT(*) AS requests, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens FROM v_dashboard_usage GROUP BY model ORDER BY requests DESC;",
+          "rawSql": "SELECT model, COUNT(*) AS requests, SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens FROM v_dashboard_usage WHERE $__timeFilter(created_at) GROUP BY model ORDER BY requests DESC;",
           "format": "table"
         }
       ]
@@ -34,9 +45,22 @@
       "title": "Delay (p50 / p95 / p99 ms)",
       "type": "stat",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ms",
+          "color": { "mode": "fixed", "fixedColor": "text" },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "text", "value": null }
+            ]
+          }
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "rawSql": "SELECT percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) AS p50_ms, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms, percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) AS p99_ms FROM v_dashboard_latency;",
+          "rawSql": "SELECT percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) AS p50_ms, percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_ms, percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) AS p99_ms FROM v_dashboard_latency WHERE $__timeFilter(created_at);",
           "format": "table"
         }
       ]
@@ -48,7 +72,7 @@
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
       "targets": [
         {
-          "rawSql": "SELECT status_code, COALESCE(reject_reason, 'none') AS reject_reason, injection_status, COUNT(*) AS total FROM v_dashboard_failures GROUP BY status_code, reject_reason, injection_status ORDER BY total DESC;",
+          "rawSql": "SELECT status_code, COALESCE(reject_reason, 'none') AS reject_reason, injection_status, COUNT(*) AS total FROM v_dashboard_failures WHERE $__timeFilter(created_at) GROUP BY status_code, reject_reason, injection_status ORDER BY total DESC;",
           "format": "table"
         }
       ]
@@ -58,9 +82,15 @@
       "title": "Cache Hit Rate",
       "type": "stat",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent"
+        },
+        "overrides": []
+      },
       "targets": [
         {
-          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE cache_status = 'hit') / NULLIF(COUNT(*), 0), 2) AS hit_rate_pct FROM v_dashboard_cache;",
+          "rawSql": "SELECT ROUND(100.0 * COUNT(*) FILTER (WHERE cache_status = 'hit') / NULLIF(COUNT(*), 0), 2) AS hit_rate_pct FROM v_dashboard_cache WHERE $__timeFilter(created_at);",
           "format": "table"
         }
       ]

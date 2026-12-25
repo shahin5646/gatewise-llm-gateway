@@ -1,5 +1,6 @@
 """Tests for T38: Grafana login config, no passwords, and team RLS isolation."""
 
+import json
 import uuid
 from decimal import Decimal
 from pathlib import Path
@@ -53,6 +54,18 @@ def test_acc_10_dashboard_requires_login_and_has_no_passwords() -> None:
         "v_dashboard_cache",
     ):
         assert view in dash_json
+
+    dash = json.loads(dash_json)
+    panels = {p["id"]: p for p in dash["panels"]}
+    for pid in (1, 2, 3, 4, 5):
+        assert "$__timeFilter(" in panels[pid]["targets"][0]["rawSql"], (
+            f"panel {pid} missing $__timeFilter"
+        )
+    assert panels[1]["fieldConfig"]["overrides"][0]["matcher"]["options"] == "team_name"
+    assert panels[3]["fieldConfig"]["defaults"]["unit"] == "ms"
+    steps = panels[3]["fieldConfig"]["defaults"]["thresholds"]["steps"]
+    assert all(s["color"] != "red" for s in steps)
+    assert panels[5]["fieldConfig"]["defaults"]["unit"] == "percent"
 
 
 @pytest.mark.integration
