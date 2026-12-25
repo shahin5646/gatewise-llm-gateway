@@ -1,5 +1,6 @@
 """Atomic PostgreSQL budget reservations in BDT (ACC-07, FAIL-04, LOG-06)."""
 
+import logging
 import math
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -8,11 +9,14 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.db.models import BudgetPeriod, BudgetReservation, Team
 from app.errors import GatewayError
+
+logger = logging.getLogger(__name__)
 
 DHAKA_TZ = ZoneInfo("Asia/Dhaka")
 MONEY_QUANT = Decimal("0.000001")
@@ -70,8 +74,6 @@ async def reserve_budget(
         )
         .on_conflict_do_nothing(constraint="uq_budget_periods_team_period")
     )
-    await session.execute(ensure_stmt)
-
     reserve_stmt = (
         update(BudgetPeriod)
         .where(
@@ -83,21 +85,37 @@ async def reserve_budget(
         .values(reserved_bdt=BudgetPeriod.reserved_bdt + estimate_bdt)
         .returning(BudgetPeriod.id)
     )
-    period_id = (await session.execute(reserve_stmt)).scalar_one_or_none()
-    if period_id is None:
-        await session.rollback()
-        raise GatewayError(status_code=402, code="budget_exceeded")
+    try:
+        await session.execute(ensure_stmt)
+        period_id = (await session.execute(reserve_stmt)).scalar_one_or_none()
+        if period_id is None:
+            await session.rollback()
+            raise GatewayError(status_code=402, code="budget_exceeded")
 
-    reservation = BudgetReservation(
-        team_id=team.id,
-        period_id=period_id,
-        request_id=request_id,
-        reserved_bdt=estimate_bdt,
-        status="reserved",
-    )
-    session.add(reservation)
-    await session.commit()
-    return reservation
+        reservation = BudgetReservation(
+            team_id=team.id,
+            period_id=period_id,
+            request_id=request_id,
+            reserved_bdt=estimate_bdt,
+            status="reserved",
+        )
+        session.add(reservation)
+        await session.commit()
+        return reservation
+    except GatewayError:
+        raise
+    except (SQLAlchemyError, OSError) as exc:
+        # FAIL-01/FAIL-03: fail closed with 503 without leaking DB details.
+        try:
+            await session.rollback()
+        except (SQLAlchemyError, OSError):
+            pass
+        logger.error(
+            "budget_db_unavailable request_id=%s exc_type=%s",
+            request_id,
+            type(exc).__name__,
+        )
+        raise GatewayError(status_code=503, code="check_unavailable") from None
 
 
 async def settle_reservation(

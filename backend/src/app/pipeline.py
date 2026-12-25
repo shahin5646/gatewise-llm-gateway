@@ -13,6 +13,7 @@ import httpx
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from redis.asyncio import Redis
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.auth.keys import authenticate_app_key
@@ -541,6 +542,7 @@ async def run_chat_pipeline(
         defer = isinstance(getattr(session, "info", None), dict)
         if defer:
             session.info["_defer_commit"] = True
+        log_failed = False
         try:
             try:
                 await record_request_log(
@@ -564,13 +566,17 @@ async def run_chat_pipeline(
                 )
             except Exception as exc:
                 # PII-07: log request_id and exc_type only; keep settled 200 reply.
+                log_failed = True
                 logger.error(
                     "request_log_failed request_id=%s exc_type=%s",
                     request_id,
                     type(exc).__name__,
                 )
                 if defer:
-                    await session.rollback()
+                    try:
+                        await session.rollback()
+                    except (SQLAlchemyError, OSError):
+                        pass
             if pending_settlement is not None:
                 await settle_reservation(
                     session,
@@ -579,7 +585,21 @@ async def run_chat_pipeline(
                 )
             if defer:
                 session.info.pop("_defer_commit", None)
-                await session.commit()
+                if not (log_failed and pending_settlement is None):
+                    try:
+                        await session.commit()
+                    except (SQLAlchemyError, OSError) as exc:
+                        if status_code < 400 or pending_settlement is not None:
+                            raise
+                        logger.error(
+                            "request_log_failed request_id=%s exc_type=%s",
+                            request_id,
+                            type(exc).__name__,
+                        )
+                        try:
+                            await session.rollback()
+                        except (SQLAlchemyError, OSError):
+                            pass
             if succeeded_key is not None and active_redis is not None:
                 await mark_request_succeeded(
                     active_redis, succeeded_key[0], succeeded_key[1]
@@ -890,6 +910,7 @@ async def run_chat_stream_pipeline(
             defer = isinstance(getattr(session, "info", None), dict)
             if defer:
                 session.info["_defer_commit"] = True
+            log_failed = False
             try:
                 try:
                     await record_request_log(
@@ -912,13 +933,17 @@ async def run_chat_stream_pipeline(
                         attempts=attempts,
                     )
                 except Exception as exc:
+                    log_failed = True
                     logger.error(
                         "request_log_failed request_id=%s exc_type=%s",
                         request_id,
                         type(exc).__name__,
                     )
                     if defer:
-                        await session.rollback()
+                        try:
+                            await session.rollback()
+                        except (SQLAlchemyError, OSError):
+                            pass
                 if pending_settlement is not None:
                     await settle_reservation(
                         session,
@@ -927,7 +952,21 @@ async def run_chat_stream_pipeline(
                     )
                 if defer:
                     session.info.pop("_defer_commit", None)
-                    await session.commit()
+                    if not (log_failed and pending_settlement is None):
+                        try:
+                            await session.commit()
+                        except (SQLAlchemyError, OSError) as exc:
+                            if status_code < 400 or pending_settlement is not None:
+                                raise
+                            logger.error(
+                                "request_log_failed request_id=%s exc_type=%s",
+                                request_id,
+                                type(exc).__name__,
+                            )
+                            try:
+                                await session.rollback()
+                            except (SQLAlchemyError, OSError):
+                                pass
             finally:
                 if defer:
                     session.info.pop("_defer_commit", None)

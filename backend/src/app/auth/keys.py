@@ -1,14 +1,18 @@
 """Secure API key generation, hashing, and lookup (ACC-01, ACC-02)."""
 
 import hashlib
+import logging
 import secrets
 from typing import NamedTuple
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import ApiKey, App, Team
 from app.errors import GatewayError
+
+logger = logging.getLogger(__name__)
 
 KEY_PREFIX = "gw_"
 
@@ -48,7 +52,12 @@ async def authenticate_app_key(
         .join(ApiKey, ApiKey.app_id == App.id)
         .where(ApiKey.key_hash == key_hash)
     )
-    row = (await session.execute(stmt)).first()
+    try:
+        row = (await session.execute(stmt)).first()
+    except (SQLAlchemyError, OSError) as exc:
+        # FAIL-01/FAIL-03: fail closed with 503 without leaking DB details.
+        logger.error("auth_db_unavailable exc_type=%s", type(exc).__name__)
+        raise GatewayError(status_code=503, code="check_unavailable") from None
     if row is None:
         raise GatewayError(status_code=401, code="invalid_key")
 

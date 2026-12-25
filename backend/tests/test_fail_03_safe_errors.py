@@ -2,13 +2,18 @@
 
 import logging
 import uuid
-from unittest.mock import AsyncMock
+from decimal import Decimal
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import OperationalError
 
 from app import pipeline
+from app.auth.keys import AuthenticatedApp
 from app.config import Settings
+from app.db.models import ApiKey, App, Team
+from app.db.session import get_db_session
 from app.main import create_app
 
 
@@ -122,3 +127,115 @@ def test_fail_03_admin_errors_echo_no_input_or_keys(
         for secret in (admin_secret, caller_secret, team_marker, "01300000001"):
             assert secret not in resp.text
             assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_fail_01_auth_db_unreachable_returns_503_check_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stream: bool,
+) -> None:
+    db_secret = "postgresql://gateway:db-secret-pass@127.0.0.1:19998/gateway"
+    db_err = OperationalError("SELECT 1", None, OSError(f"connect failed {db_secret}"))
+    fake_session = AsyncMock()
+    fake_session.info = {}
+    fake_session.add = MagicMock()
+    fake_session.execute = AsyncMock(side_effect=db_err)
+    fake_session.rollback = AsyncMock(side_effect=db_err)
+    fake_session.commit = AsyncMock(side_effect=db_err)
+
+    provider_mock = AsyncMock()
+    stream_mock = AsyncMock()
+    monkeypatch.setattr(pipeline, "call_provider", provider_mock)
+    monkeypatch.setattr(pipeline, "stream_provider", stream_mock)
+
+    app = create_app(Settings(usd_to_bdt_rate=Decimal("100")))
+    app.dependency_overrides[get_db_session] = lambda: fake_session
+    app.state.session_factory = MagicMock()
+    client = TestClient(app, raise_server_exceptions=False)
+
+    with caplog.at_level(logging.INFO):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": stream,
+            },
+            headers={"Authorization": "Bearer gw_dummy_key"},
+        )
+
+    assert resp.status_code == 503
+    _assert_safe_error_shape(resp.json(), resp.headers.get("X-Request-ID"))
+    assert resp.json()["code"] == "check_unavailable"
+    provider_mock.assert_not_called()
+    stream_mock.assert_not_called()
+    for secret in ("db-secret-pass", "19998", "postgresql://"):
+        assert secret not in resp.text
+        assert secret not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_fail_01_budget_db_unreachable_returns_503_check_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    stream: bool,
+) -> None:
+    db_secret = "postgresql://gateway:db-secret-pass@127.0.0.1:19998/gateway"
+    db_err = OperationalError("UPDATE", None, OSError(f"connect failed {db_secret}"))
+    fake_session = AsyncMock()
+    fake_session.info = {}
+    fake_session.add = MagicMock()
+    fake_session.execute = AsyncMock(side_effect=db_err)
+    fake_session.rollback = AsyncMock(side_effect=db_err)
+    fake_session.commit = AsyncMock(side_effect=db_err)
+
+    dummy_auth = AuthenticatedApp(
+        team=Team(
+            id=uuid.uuid4(),
+            name="t",
+            budget_limit_bdt=Decimal("100"),
+            allowed_providers=["mock"],
+            allowed_models=["mock-model"],
+        ),
+        app=App(id=uuid.uuid4(), team_id=uuid.uuid4(), name="a"),
+        api_key=ApiKey(id=uuid.uuid4(), app_id=uuid.uuid4(), key_hash="h"),
+    )
+    monkeypatch.setattr(
+        pipeline, "authenticate_app_key", AsyncMock(return_value=dummy_auth)
+    )
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    release_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(pipeline, "release_failed_request_id", release_mock)
+
+    provider_mock = AsyncMock()
+    stream_mock = AsyncMock()
+    monkeypatch.setattr(pipeline, "call_provider", provider_mock)
+    monkeypatch.setattr(pipeline, "stream_provider", stream_mock)
+
+    app = create_app(Settings(usd_to_bdt_rate=Decimal("100")))
+    app.dependency_overrides[get_db_session] = lambda: fake_session
+    app.state.session_factory = MagicMock()
+    client = TestClient(app, raise_server_exceptions=False)
+
+    with caplog.at_level(logging.INFO):
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": stream,
+            },
+            headers={"Authorization": "Bearer gw_dummy_key"},
+        )
+
+    assert resp.status_code == 503
+    _assert_safe_error_shape(resp.json(), resp.headers.get("X-Request-ID"))
+    assert resp.json()["code"] == "check_unavailable"
+    release_mock.assert_awaited_once()
+    provider_mock.assert_not_called()
+    stream_mock.assert_not_called()
+    for secret in ("db-secret-pass", "19998", "postgresql://"):
+        assert secret not in resp.text
+        assert secret not in caplog.text
