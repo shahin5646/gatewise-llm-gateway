@@ -50,6 +50,8 @@ class CreateAppRequest(BaseModel):
     team_id: uuid.UUID
     name: str = Field(min_length=1, max_length=120)
     allowed_domains: list[str] = Field(default_factory=list)
+    enforce_approved_numbers: bool = False
+    approved_numbers: list[str] = Field(default_factory=list)
 
 
 class AppResponse(BaseModel):
@@ -57,6 +59,8 @@ class AppResponse(BaseModel):
     team_id: uuid.UUID
     name: str
     allowed_domains: list[str]
+    enforce_approved_numbers: bool
+    approved_numbers: list[str]
     created_at: datetime
 
 
@@ -202,10 +206,15 @@ async def create_app_record(
         raise GatewayError(status_code=404, code="not_found")
 
     allowed_domains = _validate_allowed_domains(payload.allowed_domains)
+    approved_numbers = [
+        str(n).strip() for n in payload.approved_numbers if str(n).strip()
+    ]
     app_record = App(
         team_id=payload.team_id,
         name=payload.name,
         allowed_domains=allowed_domains,
+        enforce_approved_numbers=payload.enforce_approved_numbers,
+        approved_numbers=approved_numbers,
     )
     session.add(app_record)
     try:
@@ -219,6 +228,8 @@ async def create_app_record(
         team_id=app_record.team_id,
         name=app_record.name,
         allowed_domains=list(app_record.allowed_domains or []),
+        enforce_approved_numbers=bool(app_record.enforce_approved_numbers),
+        approved_numbers=list(app_record.approved_numbers or []),
         created_at=app_record.created_at,
     )
 

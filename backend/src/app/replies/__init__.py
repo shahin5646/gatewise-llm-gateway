@@ -5,6 +5,7 @@ from app.replies.checks import (
     generate_canary_hex,
     inject_canary_system_message,
     validate_allowed_links,
+    validate_approved_numbers,
     validate_reply,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "generate_canary_hex",
     "inject_canary_system_message",
     "validate_allowed_links",
+    "validate_approved_numbers",
     "validate_reply",
 ]

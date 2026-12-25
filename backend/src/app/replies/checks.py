@@ -5,10 +5,12 @@ import json
 import re
 import secrets
 from collections.abc import Sequence
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 from app.errors import GatewayError
 from app.masking import mask_text
+from app.masking.masker import BANGLA_TO_LATIN
 from app.providers.mock import MockProviderResult
 
 CANARY_HEX_BYTES = 8
@@ -163,6 +165,67 @@ def validate_allowed_links(
             raise GatewayError(status_code=502, code="bad_reply")
 
 
+_LIST_STEP_RE = re.compile(r"(?m)^\s*(?:\|\s*)?(?:\d+|[০-৯]+)[.)]\s+")
+_STEP_LABEL_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_\u0980-\u09FF])(?:Step|ধাপ)\s*(?:\d+|[০-৯]+)(?![0-9০-৯])"
+)
+_MONTH = r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*"
+_NON_FEE_RE = re.compile(
+    rf"(\b24/7\b|\b\d{{4}}-\d{{2}}-\d{{2}}\b|\b\d{{1,2}}/\d{{1,2}}/\d{{2,4}}\b"
+    rf"|\b\d{{1,2}}\s+{_MONTH}\s+\d{{4}}\b|\b{_MONTH}\s+\d{{1,2}},?\s+\d{{4}}\b"
+    rf"|\b\d{{1,2}}:\d{{2}}(?::\d{{2}})?(?:\s*[AP]M)?\b)",
+    re.IGNORECASE,
+)
+_FIGURE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(\d{1,3}(?:,\d{2,3})+(?:\.\d+)?|\d+(?:\.\d+)?)"
+    r"(?:\s*(%|k\b|lakhs?\b|হাজার))?(?![A-Za-z])",
+    re.IGNORECASE,
+)
+
+
+def _normalize_figure_match(num_str: str, suffix: str | None) -> tuple[Decimal, bool]:
+    cleaned = num_str.replace(",", "")
+    value = Decimal(cleaned)
+    is_pct = False
+    if suffix:
+        unit = suffix.strip().lower()
+        if unit == "%":
+            is_pct = True
+        elif unit in {"k", "হাজার"}:
+            value *= Decimal("1000")
+        elif unit in {"lakh", "lakhs"}:
+            value *= Decimal("100000")
+    return (value.normalize(), is_pct)
+
+
+def extract_figures(text: str) -> list[tuple[Decimal, bool]]:
+    """Extract normalized (Decimal, is_percent) figures, ignoring steps/dates/times."""
+    stripped = COMPLETE_PLACEHOLDER_RE.sub(" ", text)
+    stripped = _LIST_STEP_RE.sub(" ", stripped)
+    stripped = _STEP_LABEL_RE.sub(" ", stripped)
+    stripped = stripped.translate(BANGLA_TO_LATIN)
+    stripped = _NON_FEE_RE.sub(" ", stripped)
+
+    figures: list[tuple[Decimal, bool]] = []
+    for match in _FIGURE_RE.finditer(stripped):
+        try:
+            figures.append(_normalize_figure_match(match.group(1), match.group(2)))
+        except InvalidOperation:
+            continue
+    return figures
+
+
+def validate_approved_numbers(text: str, approved_numbers: Sequence[str]) -> None:
+    """Reject replies containing any figure not in the app's approved list (REP-03)."""
+    approved_set: set[tuple[Decimal, bool]] = set()
+    for raw in approved_numbers:
+        approved_set.update(extract_figures(str(raw)))
+
+    for figure in extract_figures(text):
+        if figure not in approved_set:
+            raise GatewayError(status_code=502, code="unapproved_figure")
+
+
 def validate_reply(
     result: MockProviderResult,
     mapping: dict[str, str],
@@ -170,6 +233,8 @@ def validate_reply(
     require_json: bool = False,
     canary_hex: str | None = None,
     allowed_domains: Sequence[str] = (),
+    enforce_approved_numbers: bool = False,
+    approved_numbers: Sequence[str] = (),
 ) -> str:
     """Validate structure, safety, and placeholders before restoring (REP-01..03)."""
     # REP-01: reject empty, cut-off, or invalid-usage replies.
@@ -199,4 +264,6 @@ def validate_reply(
             raise GatewayError(status_code=502, code="bad_reply")
 
     validate_allowed_links(result.content, allowed_domains)
+    if enforce_approved_numbers:
+        validate_approved_numbers(result.content, approved_numbers)
     return check_and_mask_reply(result.content, mapping)

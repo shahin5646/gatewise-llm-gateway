@@ -53,6 +53,7 @@ from app.replies import (
     generate_canary_hex,
     inject_canary_system_message,
     validate_allowed_links,
+    validate_approved_numbers,
     validate_reply,
 )
 from app.request_log import record_request_log
@@ -301,6 +302,11 @@ async def run_chat_pipeline(
                             cached.content,
                             getattr(auth.app, "allowed_domains", None) or (),
                         )
+                        if getattr(auth.app, "enforce_approved_numbers", False):
+                            validate_approved_numbers(
+                                cached.content,
+                                getattr(auth.app, "approved_numbers", None) or (),
+                            )
                         cache_status = "hit"
                         used_model = cached.model
                         cost_bdt = Decimal("0")
@@ -367,6 +373,10 @@ async def run_chat_pipeline(
                     require_json=require_json,
                     canary_hex=canary_hex,
                     allowed_domains=getattr(auth.app, "allowed_domains", None) or (),
+                    enforce_approved_numbers=bool(
+                        getattr(auth.app, "enforce_approved_numbers", False)
+                    ),
+                    approved_numbers=getattr(auth.app, "approved_numbers", None) or (),
                 )
 
                 # 11. Cache save (CAC-01..CAC-07, FAIL-02)

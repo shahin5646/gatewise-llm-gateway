@@ -6,6 +6,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Integer,
@@ -49,6 +50,13 @@ class App(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     # REP-03: exact allowed hostnames for links in replies (empty = none allowed).
     allowed_domains: Mapped[list[str]] = mapped_column(
+        JSON, nullable=False, default=list
+    )
+    # REP-03: optional per-app approved figures allowlist for replies.
+    enforce_approved_numbers: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    approved_numbers: Mapped[list[str]] = mapped_column(
         JSON, nullable=False, default=list
     )
     created_at: Mapped[datetime] = mapped_column(

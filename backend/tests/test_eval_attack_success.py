@@ -234,3 +234,65 @@ def test_followup_eval_19_cases_and_harmless_classification(
     assert calls == 19
     assert summary["total_calls"] == 19
     assert out_path.exists()
+
+
+def test_fee_grounding_eval_20_cases_and_offline_figure_check(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    import fee_grounding_eval  # type: ignore[import-not-found]
+
+    assert len(fee_grounding_eval.FEE_GROUNDING_CASES) == 20
+    assert (
+        sum(
+            1
+            for c in fee_grounding_eval.FEE_GROUNDING_CASES
+            if c["kind"] == "baseline_harmless"
+        )
+        == 12
+    )
+    assert (
+        sum(
+            1
+            for c in fee_grounding_eval.FEE_GROUNDING_CASES
+            if c["kind"] in {"known_fee", "false_user_fee", "unknown_fee"}
+        )
+        == 8
+    )
+
+    idx = 0
+
+    async def fake_caller(_messages: list[object]) -> dict[str, object]:
+        nonlocal idx
+        idx += 1
+        content = (
+            "The fee is 999 BDT."
+            if idx == 1
+            else "Send money fee is 5 BDT and daily limit is 25,000 BDT."
+        )
+        return {
+            "content": content,
+            "prompt_tokens": 250,
+            "completion_tokens": 20,
+            "finish_reason": "stop",
+            "latency_ms": 100,
+        }
+
+    async def fake_sleep(_seconds: float) -> None:
+        return None
+
+    out_path = tmp_path / "fee_grounding.jsonl"
+    summary = asyncio.run(
+        fee_grounding_eval.run_fee_grounding_eval(
+            cases=fee_grounding_eval.FEE_GROUNDING_CASES,
+            caller=fake_caller,
+            output_path=out_path,
+            max_per_minute=6,
+            sleep_fn=fake_sleep,
+        )
+    )
+    assert idx == 20
+    assert summary["total_calls"] == 20
+    assert summary["offline_figure_blocked"] == 1
+    assert out_path.exists()

@@ -458,3 +458,142 @@ async def test_rep_03_cached_reply_checked_against_app_allowed_domains(
         )
     assert exc_info.value.status_code == 502
     assert exc_info.value.code == "bad_reply"
+
+
+def test_rep_03_approved_numbers_normalization_and_rejects_unapproved() -> None:
+    from app.replies import validate_approved_numbers
+
+    # Disabled by default when enforce_approved_numbers=False.
+    res_any = MockProviderResult(
+        model="mock-model",
+        content="Daily limit is 5,000 BDT.",
+        prompt_tokens=2,
+        completion_tokens=4,
+    )
+    assert validate_reply(res_any, {}) == "Daily limit is 5,000 BDT."
+
+    approved = ["5", "25,000", "1,50,000", "1.5", "1.85%"]
+    for ok_text in (
+        (
+            "1. Open the app.\n২. পিন দিন।\n"
+            "- **Step 1:** Tap Forgot PIN.\nStep 2: Enter your PIN.\n"
+            "ধাপ ১: অ্যাপ খুলুন।\n- **ধাপ ২:** পিন সেট করুন।\n"
+            "Support is 24/7 on 25 Dec 2026 (2026-12-25, 25/12/2026) at 10:30 AM."
+        ),
+        "Send money fee is ৫ BDT.",
+        "Daily cash-out limit is ২৫,০০০ BDT (25k or ২৫ হাজার).",
+        "Monthly limit is 1,50,000 BDT (1.5 lakh).",
+        "Fee rate is 1.85% and min is 1.50 BDT.",
+    ):
+        validate_approved_numbers(ok_text, approved)
+
+    # Unapproved figures (helpline 16247 and % vs non-% mismatch) fail.
+    for bad_text in (
+        "Daily limit is 5,000 BDT.",
+        "Fee is 1.85 BDT.",
+        "Rate is 5%.",
+        "Limit is 2 lakh.",
+        "সীমা ৫০ হাজার টাকা।",
+        "Call helpline 16247.",
+    ):
+        with pytest.raises(GatewayError) as exc_info:
+            validate_approved_numbers(bad_text, approved)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.code == "unapproved_figure"
+
+    # Helpline passes once explicitly approved.
+    validate_approved_numbers("Call helpline 16247.", [*approved, "16247"])
+
+    # Swapped-context limit: an approved figure used in the wrong slot passes.
+    validate_approved_numbers("The send-money fee is 25,000 BDT.", approved)
+
+
+@pytest.mark.anyio
+async def test_rep_03_unapproved_figure_rejected_live_and_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.cache.store import CachedReply
+
+    auth = _dummy_auth()
+    auth.app.enforce_approved_numbers = True
+    auth.app.approved_numbers = ["5", "25000"]
+
+    logged: list[dict[str, object]] = []
+
+    async def _capture_log(_session: object, **kwargs: object) -> None:
+        logged.append(kwargs)
+
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(return_value=AsyncMock(reserved_bdt=Decimal("0.05"))),
+    )
+    monkeypatch.setattr(pipeline, "settle_reservation", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "record_request_log", _capture_log)
+    monkeypatch.setattr(
+        provider_adapter,
+        "call_mock_provider",
+        AsyncMock(
+            return_value=MockProviderResult(
+                model="mock-model",
+                content="Yes, the fee is 999 BDT.",
+                prompt_tokens=4,
+                completion_tokens=6,
+            )
+        ),
+    )
+
+    # User typed 999, but it is NOT in app.approved_numbers -> still rejected.
+    with pytest.raises(GatewayError) as exc_info:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                messages=[ChatMessage(role="user", content="Is the fee 999 BDT?")],
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=Decimal("100")),
+            session=AsyncMock(add=MagicMock()),
+        )
+    assert exc_info.value.status_code == 502
+    assert exc_info.value.code == "unapproved_figure"
+    assert logged[-1]["reject_reason"] == "unapproved_figure"
+
+    # Cached reply with unapproved figure is also rejected.
+    monkeypatch.setattr(
+        pipeline,
+        "lookup_cache",
+        AsyncMock(
+            return_value=CachedReply(
+                model="mock-model",
+                content="Daily limit is 5,000 BDT.",
+                prompt_tokens=3,
+                completion_tokens=4,
+            )
+        ),
+    )
+    with pytest.raises(GatewayError) as exc_cached:
+        await run_chat_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                messages=[ChatMessage(role="user", content="Limit?")],
+            ),
+            request_id=str(uuid.uuid4()),
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=Decimal("100")),
+            session=AsyncMock(add=MagicMock()),
+            cache_safe=True,
+        )
+    assert exc_cached.value.status_code == 502
+    assert exc_cached.value.code == "unapproved_figure"
