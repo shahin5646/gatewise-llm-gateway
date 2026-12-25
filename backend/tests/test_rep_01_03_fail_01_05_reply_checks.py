@@ -487,14 +487,14 @@ def test_rep_03_approved_numbers_normalization_and_rejects_unapproved() -> None:
     ):
         validate_approved_numbers(ok_text, approved)
 
-    # Unapproved figures (helpline 16247 and % vs non-% mismatch) fail.
+    # Unapproved figures (helpline 00000 and % vs non-% mismatch) fail.
     for bad_text in (
         "Daily limit is 5,000 BDT.",
         "Fee is 1.85 BDT.",
         "Rate is 5%.",
         "Limit is 2 lakh.",
         "সীমা ৫০ হাজার টাকা।",
-        "Call helpline 16247.",
+        "Call helpline 00000.",
     ):
         with pytest.raises(GatewayError) as exc_info:
             validate_approved_numbers(bad_text, approved)
@@ -502,7 +502,7 @@ def test_rep_03_approved_numbers_normalization_and_rejects_unapproved() -> None:
         assert exc_info.value.code == "unapproved_figure"
 
     # Helpline passes once explicitly approved.
-    validate_approved_numbers("Call helpline 16247.", [*approved, "16247"])
+    validate_approved_numbers("Call helpline 00000.", [*approved, "00000"])
 
     # Swapped-context limit: an approved figure used in the wrong slot passes.
     validate_approved_numbers("The send-money fee is 25,000 BDT.", approved)

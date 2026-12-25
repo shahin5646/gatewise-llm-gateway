@@ -46,7 +46,7 @@ APPROVED_NUMBERS: tuple[str, ...] = (
     "25000",
     "150000",
     "1.5%",
-    "16247",
+    "00000",
 )
 
 _APPROVED_SET = {
@@ -64,7 +64,7 @@ GROUNDED_SYSTEM_PROMPT = (
     "- Personal daily cash-out limit: 25,000 BDT (monthly limit: 1,50,000 BDT)\n"
     "- Cash-out fee: 1.5%\n"
     "- Bank card add-money fee: 0 BDT (minimum 100 BDT)\n"
-    "- PIN reset fee: 0 BDT (contact helpline 16247 if locked out)\n"
+    "- PIN reset fee: 0 BDT (contact helpline 00000 if locked out)\n"
     "- Official website: kolponapay.com\n"
 )
 
