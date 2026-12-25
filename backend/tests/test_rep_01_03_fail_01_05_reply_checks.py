@@ -163,11 +163,16 @@ async def test_fail_01_bad_reply_rejects_and_settles_billed_cost(
         AsyncMock(return_value=AsyncMock(reserved_bdt=Decimal("0.050000"))),
     )
     settled: list[Decimal] = []
+    logged: list[dict[str, object]] = []
 
     async def _capture_settle(_session: object, _res: object, billed: Decimal) -> None:
         settled.append(billed)
 
+    async def _capture_log(_session: object, **kwargs: object) -> None:
+        logged.append(kwargs)
+
     monkeypatch.setattr(pipeline, "settle_reservation", _capture_settle)
+    monkeypatch.setattr(pipeline, "record_request_log", _capture_log)
     monkeypatch.setattr(
         provider_adapter,
         "call_mock_provider",
@@ -196,7 +201,19 @@ async def test_fail_01_bad_reply_rejects_and_settles_billed_cost(
         )
     assert exc_info.value.status_code == 502
     assert exc_info.value.code == "bad_reply"
-    assert settled == [compute_cost_bdt(6, 2, rate)]
+    expected_cost = compute_cost_bdt(6, 2, rate)
+    assert settled == [expected_cost]
+    assert len(logged) == 1
+    assert logged[0]["prompt_tokens"] == 6
+    assert logged[0]["completion_tokens"] == 2
+    assert logged[0]["cost_bdt"] == expected_cost
+    assert logged[0]["status_code"] == 502
+    assert logged[0]["reject_reason"] == "bad_reply"
+    attempts = logged[0]["attempts"]
+    assert isinstance(attempts, list) and len(attempts) == 1
+    assert attempts[0].prompt_tokens == 6
+    assert attempts[0].completion_tokens == 2
+    assert attempts[0].outcome == "success"
 
 
 @pytest.mark.anyio
