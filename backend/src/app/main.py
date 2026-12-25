@@ -9,6 +9,7 @@ from typing import Annotated
 
 import httpx
 from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.datastructures import Headers, MutableHeaders
@@ -30,6 +31,7 @@ from app.pipeline import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     run_chat_pipeline,
+    run_chat_stream_pipeline,
 )
 from app.request_log import run_log_retention_purge
 
@@ -156,15 +158,35 @@ class GatewayApp(FastAPI):
 v1_router = APIRouter(prefix=API_V1_PREFIX)
 
 
-@v1_router.post("/chat/completions", response_model=ChatCompletionResponse)
+@v1_router.post("/chat/completions", response_model=None)
 async def chat_completions(
     request: Request,
     payload: ChatCompletionRequest,
     session: Annotated[AsyncSession, Depends(get_db_session)],
-) -> ChatCompletionResponse:
-    """OpenAI-compatible chat completions endpoint (ACC-05, ORD-01)."""
+) -> ChatCompletionResponse | StreamingResponse:
+    """OpenAI-compatible chat completions endpoint (ACC-05, ORD-01, FAIL-05)."""
     raw_body = await request.body()
     cache_safe = request.headers.get("X-Cache-Safe", "").strip().lower() == "true"
+    if payload.stream:
+        session_factory = getattr(request.app.state, "session_factory", None)
+        if session_factory is None and request.app.state.settings.database_url:
+            engine = build_async_engine(request.app.state.settings.database_url)
+            request.app.state.db_engine = engine
+            session_factory = async_sessionmaker(engine, expire_on_commit=False)
+            request.app.state.session_factory = session_factory
+        assert session_factory is not None
+        return await run_chat_stream_pipeline(
+            auth_header=request.headers.get("Authorization", ""),
+            payload=payload,
+            request_id=get_request_id(request),
+            body_bytes=len(raw_body),
+            settings=request.app.state.settings,
+            session=session,
+            session_factory=session_factory,
+            cache_safe=cache_safe,
+            redis_client=getattr(request.app.state, "redis_client", None),
+            http_client=getattr(request.app.state, "http_client", None),
+        )
     return await run_chat_pipeline(
         auth_header=request.headers.get("Authorization", ""),
         payload=payload,

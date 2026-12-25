@@ -1,7 +1,10 @@
 """Provider adapter with TLS, allowlists, pinned models, retry and timeout caps."""
 
 import asyncio
+import json
 import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from decimal import Decimal
 from urllib.parse import urlsplit
 
@@ -704,6 +707,494 @@ async def call_provider(
                     candidate_idx += 1
             else:
                 break
+    finally:
+        if owns_client and client is not None:
+            await client.aclose()
+
+    if groq_rate_limited and attempts and attempts[-1].status_code == 429:
+        raise GatewayError(status_code=429, code="rate_limited")
+    raise GatewayError(status_code=503, code="providers_unavailable")
+
+
+@dataclass
+class ProviderStreamEvent:
+    """Normalized streaming delta or completion event from a provider."""
+
+    spec: ProviderSpec
+    delta: str = ""
+    finish_reason: str | None = None
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+async def call_mock_stream_provider(
+    model: str, messages: list[dict[str, str]]
+) -> AsyncIterator[ProviderStreamEvent]:
+    """Stream a mock reply as an async iterator (monkeypatchable in tests)."""
+    res = await call_mock_provider(model, messages)
+    spec = PINNED_MODELS.get(
+        model,
+        ProviderSpec(provider="mock", pinned_model=model),
+    )
+    if res.content:
+        yield ProviderStreamEvent(spec=spec, delta=res.content)
+    yield ProviderStreamEvent(
+        spec=spec,
+        finish_reason=res.finish_reason,
+        prompt_tokens=res.prompt_tokens,
+        completion_tokens=res.completion_tokens,
+    )
+
+
+def _build_stream_request(
+    spec: ProviderSpec,
+    messages: list[dict[str, str]],
+    max_tokens: int | None,
+    api_key: str | None,
+) -> tuple[dict[str, str], dict[str, object]]:
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    body: dict[str, object] = {
+        "model": spec.pinned_model,
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if max_tokens is not None:
+        body["max_tokens"] = max_tokens
+    if spec.provider == "groq":
+        body["reasoning_effort"] = "low"
+    return headers, body
+
+
+def _parse_sse_chunk(spec: ProviderSpec, raw_data: str) -> ProviderStreamEvent | None:
+    try:
+        payload = json.loads(raw_data)
+    except json.JSONDecodeError as exc:
+        raise GatewayError(status_code=502, code="bad_reply") from exc
+    if not isinstance(payload, dict):
+        raise GatewayError(status_code=502, code="bad_reply")
+
+    usage = payload.get("usage")
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    if isinstance(usage, dict):
+        pt = usage.get("prompt_tokens")
+        ct = usage.get("completion_tokens")
+        if isinstance(pt, int) and not isinstance(pt, bool):
+            prompt_tokens = pt
+        if isinstance(ct, int) and not isinstance(ct, bool):
+            completion_tokens = ct
+
+    choices = payload.get("choices") or []
+    delta_text = ""
+    finish_reason: str | None = None
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            delta_obj = first.get("delta")
+            if isinstance(delta_obj, dict) and isinstance(
+                delta_obj.get("content"), str
+            ):
+                delta_text = delta_obj["content"]
+            fr = first.get("finish_reason")
+            if isinstance(fr, str):
+                finish_reason = fr
+
+    if (
+        not delta_text
+        and finish_reason is None
+        and prompt_tokens is None
+        and completion_tokens is None
+    ):
+        return None
+    return ProviderStreamEvent(
+        spec=spec,
+        delta=delta_text,
+        finish_reason=finish_reason,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+    )
+
+
+async def stream_provider(
+    requested_model: str,
+    messages: list[dict[str, str]],
+    team: Team,
+    settings: Settings,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    spec_override: ProviderSpec | None = None,
+    candidates_override: list[ProviderSpec] | None = None,
+    attempts_out: list[AttemptRecord] | None = None,
+    redis_client: Redis | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    allow_model_switch: bool = False,
+    max_tokens: int | None = None,
+) -> AsyncIterator[ProviderStreamEvent]:
+    """Stream from an allowed provider with pre-first-delta failover and caps."""
+    if candidates_override is not None:
+        if allow_model_switch or not candidates_override:
+            candidates = list(candidates_override)
+        else:
+            primary_model = candidates_override[0].pinned_model
+            candidates = [
+                c for c in candidates_override if c.pinned_model == primary_model
+            ]
+    elif spec_override is not None:
+        candidates = [spec_override]
+    else:
+        candidates = resolve_provider_candidates(
+            requested_model, team, allow_model_switch=allow_model_switch
+        )
+
+    candidates = [_spec_with_config(spec, settings) for spec in candidates]
+    attempts: list[AttemptRecord] = attempts_out if attempts_out is not None else []
+    max_attempts = 1 + max(0, settings.max_retries)
+
+    for spec in candidates:
+        if spec.endpoint_url:
+            validate_provider_url(spec.endpoint_url)
+
+    active_candidates: list[ProviderSpec] = []
+    for spec in candidates:
+        if spec.provider in {"groq", "openai"} and not _provider_api_key(
+            spec.provider, settings
+        ):
+            attempts.append(
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=0,
+                    outcome="missing_api_key",
+                    may_have_reached_provider=False,
+                )
+            )
+            continue
+        if await is_circuit_open(redis_client, spec.provider):
+            attempts.append(
+                AttemptRecord(
+                    provider=spec.provider,
+                    model=spec.pinned_model,
+                    attempt=0,
+                    outcome="circuit_open_skipped",
+                )
+            )
+        else:
+            active_candidates.append(spec)
+
+    if not active_candidates:
+        raise GatewayError(status_code=503, code="providers_unavailable")
+
+    owns_client = http_client is None or transport is not None
+    client: httpx.AsyncClient | None = None
+    deadline = time.monotonic() + settings.provider_total_timeout_seconds
+    candidate_idx = 0
+    no_retry_providers: set[str] = set()
+    groq_rate_limited = False
+
+    try:
+        for attempt_idx in range(max_attempts):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            while (
+                candidate_idx < len(active_candidates)
+                and active_candidates[candidate_idx].provider in no_retry_providers
+            ):
+                candidate_idx += 1
+            if candidate_idx >= len(active_candidates):
+                break
+
+            attempt_num = attempt_idx + 1
+            spec = active_candidates[candidate_idx]
+            attempt_timeout = min(settings.provider_timeout_seconds, remaining)
+            attempt_max_tokens = (
+                effective_output_tokens_for_spec(spec, max_tokens, settings)
+                if max_tokens is not None
+                else None
+            )
+
+            # Mock streaming path (no HTTP transport).
+            if (
+                spec.provider in {"mock", "mock-backup"}
+                and transport is None
+                and not spec.endpoint_url
+            ):
+                yielded_delta = False
+                last_pt: int | None = None
+                last_ct: int | None = None
+                attempt_deadline = min(deadline, time.monotonic() + attempt_timeout)
+                try:
+                    async with asyncio.timeout(
+                        max(0.01, attempt_deadline - time.monotonic())
+                    ):
+                        async for ev in call_mock_stream_provider(
+                            spec.pinned_model, messages
+                        ):
+                            if time.monotonic() > deadline:
+                                raise TimeoutError
+                            if ev.delta:
+                                yielded_delta = True
+                            if ev.prompt_tokens is not None:
+                                last_pt = ev.prompt_tokens
+                            if ev.completion_tokens is not None:
+                                last_ct = ev.completion_tokens
+                            yield ProviderStreamEvent(
+                                spec=spec,
+                                delta=ev.delta,
+                                finish_reason=ev.finish_reason,
+                                prompt_tokens=ev.prompt_tokens,
+                                completion_tokens=ev.completion_tokens,
+                            )
+                except TimeoutError as exc:
+                    attempts.append(
+                        AttemptRecord(
+                            provider=spec.provider,
+                            model=spec.pinned_model,
+                            attempt=attempt_num,
+                            outcome="stream_error" if yielded_delta else "timeout",
+                            may_have_reached_provider=True,
+                        )
+                    )
+                    await record_provider_failure(
+                        redis_client,
+                        spec.provider,
+                        failure_threshold=settings.circuit_breaker_failure_threshold,
+                        cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                    )
+                    if yielded_delta:
+                        raise GatewayError(status_code=502, code="bad_reply") from exc
+                    if deadline - time.monotonic() <= 0 or attempt_timeout >= remaining:
+                        break
+                    if candidate_idx + 1 < len(active_candidates):
+                        candidate_idx += 1
+                    continue
+                except GatewayError as exc:
+                    if not yielded_delta and exc.status_code == 503:
+                        attempts.append(
+                            AttemptRecord(
+                                provider=spec.provider,
+                                model=spec.pinned_model,
+                                attempt=attempt_num,
+                                outcome="retryable_status",
+                                status_code=503,
+                            )
+                        )
+                        await record_provider_failure(
+                            redis_client,
+                            spec.provider,
+                            failure_threshold=settings.circuit_breaker_failure_threshold,
+                            cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                        )
+                        if candidate_idx + 1 < len(active_candidates):
+                            candidate_idx += 1
+                        continue
+                    attempts.append(
+                        AttemptRecord(
+                            provider=spec.provider,
+                            model=spec.pinned_model,
+                            attempt=attempt_num,
+                            outcome="stream_error",
+                            status_code=exc.status_code,
+                            may_have_reached_provider=True,
+                        )
+                    )
+                    raise
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome="success",
+                        status_code=200,
+                        prompt_tokens=last_pt or 0,
+                        completion_tokens=last_ct or 0,
+                        may_have_reached_provider=True,
+                    )
+                )
+                await record_provider_success(redis_client, spec.provider)
+                return
+
+            # HTTP SSE streaming path.
+            api_key = _provider_api_key(spec.provider, settings)
+            if client is None:
+                client = (
+                    httpx.AsyncClient(
+                        timeout=settings.provider_timeout_seconds,
+                        verify=True,
+                        transport=transport,
+                    )
+                    if owns_client
+                    else http_client
+                )
+            assert client is not None
+            headers, body = _build_stream_request(
+                spec, messages, attempt_max_tokens, api_key
+            )
+            yielded_delta = False
+            last_pt = None
+            last_ct = None
+            attempt_deadline = min(deadline, time.monotonic() + attempt_timeout)
+
+            try:
+                async with asyncio.timeout(
+                    max(0.01, attempt_deadline - time.monotonic())
+                ):
+                    async with client.stream(
+                        "POST",
+                        spec.endpoint_url,
+                        headers=headers,
+                        json=body,
+                        timeout=attempt_timeout,
+                    ) as response:
+                        if _is_retryable_status(response.status_code):
+                            await response.aread()
+                            if response.status_code == 429 and spec.provider == "groq":
+                                groq_rate_limited = True
+                                no_retry_providers.add(spec.provider)
+                            attempts.append(
+                                AttemptRecord(
+                                    provider=spec.provider,
+                                    model=spec.pinned_model,
+                                    attempt=attempt_num,
+                                    outcome="retryable_status",
+                                    status_code=response.status_code,
+                                    may_have_reached_provider=True,
+                                )
+                            )
+                            await record_provider_failure(
+                                redis_client,
+                                spec.provider,
+                                failure_threshold=settings.circuit_breaker_failure_threshold,
+                                cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                            )
+                            if candidate_idx + 1 < len(active_candidates):
+                                candidate_idx += 1
+                            continue
+                        if response.status_code >= 400:
+                            await response.aread()
+                            attempts.append(
+                                AttemptRecord(
+                                    provider=spec.provider,
+                                    model=spec.pinned_model,
+                                    attempt=attempt_num,
+                                    outcome="non_retryable_status",
+                                    status_code=response.status_code,
+                                    may_have_reached_provider=(
+                                        response.status_code not in {400, 401, 403, 404}
+                                    ),
+                                )
+                            )
+                            if response.status_code in {401, 403, 404}:
+                                if response.status_code in {401, 403}:
+                                    await record_provider_failure(
+                                        redis_client,
+                                        spec.provider,
+                                        failure_threshold=settings.circuit_breaker_failure_threshold,
+                                        cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                                    )
+                                no_retry_providers.add(spec.provider)
+                                candidate_idx += 1
+                                continue
+                            break
+
+                        async for line in response.aiter_lines():
+                            if time.monotonic() > deadline:
+                                raise TimeoutError
+                            stripped = line.strip()
+                            if not stripped or stripped.startswith(":"):
+                                continue
+                            if not stripped.startswith("data:"):
+                                continue
+                            data = stripped[5:].strip()
+                            if data == "[DONE]":
+                                break
+                            ev = _parse_sse_chunk(spec, data)
+                            if ev is None:
+                                continue
+                            if ev.delta:
+                                yielded_delta = True
+                            if ev.prompt_tokens is not None:
+                                last_pt = ev.prompt_tokens
+                            if ev.completion_tokens is not None:
+                                last_ct = ev.completion_tokens
+                            yield ev
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome="success",
+                        status_code=200,
+                        prompt_tokens=last_pt or 0,
+                        completion_tokens=last_ct or 0,
+                        may_have_reached_provider=True,
+                    )
+                )
+                await record_provider_success(redis_client, spec.provider)
+                return
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as err:
+                if yielded_delta:
+                    attempts.append(
+                        AttemptRecord(
+                            provider=spec.provider,
+                            model=spec.pinned_model,
+                            attempt=attempt_num,
+                            outcome="stream_error",
+                            may_have_reached_provider=True,
+                        )
+                    )
+                    raise GatewayError(status_code=502, code="bad_reply") from err
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome="connection_error",
+                        may_have_reached_provider=False,
+                    )
+                )
+                await record_provider_failure(
+                    redis_client,
+                    spec.provider,
+                    failure_threshold=settings.circuit_breaker_failure_threshold,
+                    cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                )
+                if candidate_idx + 1 < len(active_candidates):
+                    candidate_idx += 1
+                continue
+            except (TimeoutError, httpx.TimeoutException, httpx.HTTPError) as exc:
+                outcome = "stream_error" if yielded_delta else "timeout"
+                if (
+                    not yielded_delta
+                    and isinstance(exc, httpx.HTTPError)
+                    and not isinstance(exc, httpx.TimeoutException)
+                ):
+                    outcome = "stream_error"
+                attempts.append(
+                    AttemptRecord(
+                        provider=spec.provider,
+                        model=spec.pinned_model,
+                        attempt=attempt_num,
+                        outcome=outcome,
+                        may_have_reached_provider=True,
+                    )
+                )
+                await record_provider_failure(
+                    redis_client,
+                    spec.provider,
+                    failure_threshold=settings.circuit_breaker_failure_threshold,
+                    cooldown_seconds=settings.circuit_breaker_cooldown_seconds,
+                )
+                if yielded_delta:
+                    raise GatewayError(status_code=502, code="bad_reply") from exc
+                if deadline - time.monotonic() <= 0 or attempt_timeout >= remaining:
+                    break
+                if candidate_idx + 1 < len(active_candidates):
+                    candidate_idx += 1
+                continue
     finally:
         if owns_client and client is not None:
             await client.aclose()

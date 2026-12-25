@@ -166,7 +166,7 @@ flowchart TD
 
 ## Reply checks
 
-- [ ] **REP-01** Reject empty, cut-off or wrongly formatted replies. #stage1
+- [ ] **REP-01** Reject empty, cut-off or wrongly formatted replies (when `stream=true`, `require_json` buffers the full reply before releasing, while `finish_reason="length"` emits an SSE error event if triggered mid-stream). #stage1
   *Why: apps should not treat them as complete answers.*
 - [ ] **REP-02** Before restoring values, mask new personal data in replies and reject unknown or broken placeholders. #stage1
   *Why: a model can produce data or break a placeholder.*
@@ -185,8 +185,8 @@ flowchart TD
   *Why: errors can help an attacker or expose data.*
 - [ ] **FAIL-04** Keep budgets and limits in shared, persistent storage. #stage1
   *Why: restarts or extra servers must not reset them.*
-- [ ] **FAIL-05** Do not stream replies yet. #stage1
-  *Why: sent text cannot be recalled after a failed check.*
+- [ ] **FAIL-05** Support SSE streaming when `stream=true`, with pre-first-byte failover, rolling-buffer safety checks (or full buffering for `require_json` / `enforce_approved_numbers`), disconnect-safe settlement, and no caching of incomplete or failed streams. #stage1
+  *Why: streamed text cannot be recalled once sent, so unsafe or unvalidated output must be held or aborted before release.*
 - [ ] **FAIL-06** Provide a health check. #stage1
   *Why: failures of the gateway must be noticed quickly.*
 - [ ] **FAIL-07** Run more than one instance. #stage3

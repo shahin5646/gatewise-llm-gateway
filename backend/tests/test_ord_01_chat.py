@@ -132,14 +132,15 @@ def test_ord_01_chat_valid_key_gets_reply_and_revoked_key_gets_401() -> None:
     assert body["model"] == "mock-model"
     assert body["choices"][0]["message"]["content"] == "mock-reply: ok"
 
-    # Streaming is rejected (FAIL-05).
+    # Streaming returns SSE chunks when stream=True (FAIL-05).
     stream_resp = client.post(
         "/v1/chat/completions",
         json={**chat_payload, "stream": True},
         headers={"Authorization": f"Bearer {raw_key}"},
     )
-    assert stream_resp.status_code == 400
-    assert stream_resp.json()["code"] == "unsupported_content"
+    assert stream_resp.status_code == 200
+    assert "text/event-stream" in stream_resp.headers["content-type"]
+    assert "[DONE]" in stream_resp.text
 
     # Unknown key and ADMIN_TOKEN are both rejected as app keys.
     for bad_token in ("gw_unknown_key", admin_token):

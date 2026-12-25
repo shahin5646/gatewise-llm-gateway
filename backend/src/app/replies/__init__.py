@@ -8,8 +8,10 @@ from app.replies.checks import (
     validate_approved_numbers,
     validate_reply,
 )
+from app.replies.streaming import StreamGuardBuffer
 
 __all__ = [
+    "StreamGuardBuffer",
     "check_and_mask_reply",
     "generate_canary_hex",
     "inject_canary_system_message",
