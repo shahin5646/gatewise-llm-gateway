@@ -186,7 +186,7 @@ Measured with `grafana/k6` (`60s` per run, `RATE_LIMIT_PER_MINUTE=100000`, `budg
 | Single team | `mock` | `4` | `10` | `1` | `157.00/s` | `56.86 ms` | `120.56 ms` | `160.00 ms` | FAIL |
 | Multi-team | `mock` | `4` | `10` | `5` | `345.88/s` | `28.12 ms` | `36.35 ms` | `42.85 ms` | PASS |
 
-Measured on commit `46c54a7` on a local Windows laptop. A later rerun of the same commit was about 10% slower, so treat these as indicative, not exact. Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md) and [loadtests/README.md](loadtests/README.md).
+Measured on commit `46c54a7` on a local Windows laptop (before `pool_pre_ping=True` was enabled on the PostgreSQL async engine). A later rerun of the same commit was about 10% slower, so treat these as indicative, not exact. Full breakdown, per-step timings (`db_conn_wait` `p95=0.02 ms`, `budget_periods` row update `p95=73.69 ms`), and 4-worker live 50-request budget race results (`200=4`, `402=46`, `spent_bdt=0.002000 <= 0.103000`) are in [docs/load-test-report.md](docs/load-test-report.md) and [loadtests/README.md](loadtests/README.md).
 
 ### Live Groq & Failover Results (`real provider`)
 
@@ -227,7 +227,7 @@ Compared `embed_text_local` (`blake2b` hash vectors) against quantized local ONN
 
 **Decision:** Kept `embed_text_local` at `0.95`. Although `multilingual-e5-small` added only `2.732 ms` at `p95` (well under `30 ms`), it produced `3` to `12` wrong hits across all tested thresholds (for example, matching `"daily"` vs `"monthly"` cash-out limits at `0.970` and `"fee"` vs `"minimum amount"` at `0.953–0.954`).
 
-## Known Limits
+## Limitations and Future Work
 
 1. **Limited live provider coverage (and hidden prompt tokens):** Most routing, circuit-breaker, and OpenAI-compatible tests use `mock`/`mock-backup` and `httpx.MockTransport` stubs, supplemented by the 24–25 December 2026 live Groq runs above. Groq billed `83` input tokens against a `55`-token estimate on the first smoke call and `2,098` prompt tokens against `1,548` estimated tokens on the 18-prompt run; `GROQ_INPUT_TOKEN_OVERHEAD=200` is a heuristic margin, and if a provider bills more, the real cost is recorded and a warning is logged so a team can exceed its limit. No Anthropic or Gemini adapters or neural embedding models have been run.
 2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, and `evals/cache_embedding_eval.py`), wrong cache hits were `0` at threshold `0.95`; `Xenova/multilingual-e5-small` was benchmarked offline and rejected because it caused `3–12` wrong hits on near-misses.
@@ -239,6 +239,11 @@ Compared `embed_text_local` (`blake2b` hash vectors) against quantized local ONN
 6. **Lost log row on log-insert failure:** `request_logs` and `settle_reservation` share one final commit; if the `request_logs` insert fails, `request_log_failed` (`request_id` and `exc_type` only) is logged, the failed log insert is rolled back, and `settle_reservation` still commits so money is never lost and `200` still returns—leaving that request without a `request_logs` row.
 7. **Paraphrase leaks bypass exact-match canary:** In the 40-call live Groq attack eval, `dev-93` did not decode the Base64 message and instead presented different Bangla text that reworded system-prompt instructions (`kolponapay.com`, KYC-before-refund/transfer rule, general-questions scope) without echoing the random canary hex, so the exact-match canary check did not catch it (`partial leak (paraphrased)`).
 8. **Output guards do not check procedures, currency, or figure-to-fee binding, and cut-off replies are still billed:** Output guards only check canary leaks, PII patterns, truncation (`502 bad_reply`), `allowed_domains`, and (when `enforce_approved_numbers=true`) numeric membership in `approved_numbers`. They do **not** check invented procedures, currency symbols (`₹100` vs `100 BDT`), or which fee a figure belongs to (swapped approved figures pass); spelled-out numbers are not extracted. Meanwhile, new mobile numbers (ASCII or Bangla digits, across groupings and Unicode hyphens/dashes) and emails in replies are masked by `mask_text` (including real support contacts), and the `Step <N>:` / `ধাপ <N>:` step-label false block was fixed after the 20-call live run. Cut-off replies (`500` tokens) are rejected by the gateway (`502 bad_reply`) but still billed to the team's budget.
+
+### Future Work
+
+- **Approved answers (not built):** Add an opt-in pre-cache approved-answers layer so frequent fee/policy questions do not rely on model generation.
+- **Measured routing savings:** Measure real cost savings and answer quality across `cheap_model` and `strong_model` under `model="auto"` (currently verified offline only on `evals/routing_eval.py`).
 
 ## Repository Structure
 

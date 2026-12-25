@@ -7,7 +7,7 @@ The `p95 <= 100 ms` target is kept unchanged. Multi-team concurrency (`5` teams 
 ## Test Environment & Settings
 
 - **Hardware:** 12th Gen Intel(R) Core(TM) i7-12700 (12 cores / 20 logical processors), 15.78 GB RAM (Windows host, Docker Desktop for PostgreSQL 17 and Redis 7.4.2 on `127.0.0.1`)
-- **Gateway process:** `uvicorn` (`SelectorEventLoop`, mock provider), `1` worker or `4` workers as labelled in each table
+- **Gateway process:** `uvicorn` (`SelectorEventLoop`, mock provider), `1` worker or `4` workers as labelled in each table (measured before `pool_pre_ping=True` was enabled on the PostgreSQL async engine)
 - **Settings for k6 runs:** `RATE_LIMIT_PER_MINUTE=100000`, `budget_limit_bdt=100000.000000`, `USD_TO_BDT_RATE=124.96`, `gateway_test` DB
 - **Tool:** `grafana/k6` (`k6 v2.4.0`), `60s` per run against `POST /v1/chat/completions`
 
