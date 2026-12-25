@@ -22,9 +22,13 @@ exclude-newer = "7 days"
 [dependency-groups]
 dev = [
     "httpx==0.29.0",
+    "huggingface-hub==2.8.0",
+    "numpy==2.5.5",
+    "onnxruntime==1.32.0",
     "pyright==1.1.414",
     "pytest==9.2.0",
     "ruff==0.17.7",
+    "tokenizers==1.0.0",
 ]
 
 [tool.pytest.ini_options]

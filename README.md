@@ -206,10 +206,26 @@ Measured on **25 December 2026** against Groq (`openai/gpt-oss-20b`, `reasoning_
 - **Real failover (`MAX_RETRIES=1`, `request_id=76041130-b778-460a-bae8-1c3564d35aaa`):**
   - Primary `openai` pointed at closed local port `127.0.0.1:19999` failed (`provider_attempts` `attempt_number=1`, `outcome=connection_error`), then failed over to `groq` `openai/gpt-oss-20b` (`attempt_number=2`, `outcome=success`, `200 OK`, `116` prompt / `56` completion tokens, `2858 ms`, `0.003186 BDT`).
 
+### Cache Embedding Comparison (`evals/cache_embedding_eval.py`, CPU offline)
+
+Compared `embed_text_local` (`blake2b` hash vectors) against quantized local ONNX `Xenova/multilingual-e5-small` (revision `761b726dd34fb83930e26aab4e9ac3899aa1fa78`, MIT) on `36` made-up EN/BN/Banglish pairs (`18` paraphrases + `18` near-misses), with `build_guard_signature` active for both:
+
+| Embedder | Threshold | Paraphrase Hits | Wrong Hits | CPU `p50` / `p95` |
+| --- | ---: | ---: | ---: | --- |
+| `embed_text_local` (kept) | `0.85` | `0 / 18` | `4 / 18` | `0.027 / 0.041 ms` |
+| `embed_text_local` (kept) | `0.88–0.95` | `0 / 18` | `0 / 18` | `0.027 / 0.041 ms` |
+| `multilingual-e5-small` | `0.85` | `15 / 18` | `12 / 18` | `2.241 / 2.773 ms` |
+| `multilingual-e5-small` | `0.88` | `12 / 18` | `8 / 18` | `2.241 / 2.773 ms` |
+| `multilingual-e5-small` | `0.90` | `8 / 18` | `7 / 18` | `2.241 / 2.773 ms` |
+| `multilingual-e5-small` | `0.92` | `7 / 18` | `7 / 18` | `2.241 / 2.773 ms` |
+| `multilingual-e5-small` | `0.95` | `0 / 18` | `3 / 18` | `2.241 / 2.773 ms` |
+
+**Decision:** Kept `embed_text_local` at `0.95`. Although `multilingual-e5-small` added only `2.732 ms` at `p95` (well under `30 ms`), it produced `3` to `12` wrong hits across all tested thresholds (for example, matching `"daily"` vs `"monthly"` cash-out limits at `0.970` and `"fee"` vs `"minimum amount"` at `0.953–0.954`).
+
 ## Known Limits
 
 1. **Limited live provider coverage (and hidden prompt tokens):** Most routing, circuit-breaker, and OpenAI-compatible tests use `mock`/`mock-backup` and `httpx.MockTransport` stubs, supplemented by the 24–25 December 2026 live Groq runs above. Groq billed `83` input tokens against a `55`-token estimate on the first smoke call and `2,098` prompt tokens against `1,548` estimated tokens on the 18-prompt run; `GROQ_INPUT_TOKEN_OVERHEAD=200` is a heuristic margin, and if a provider bills more, the real cost is recorded and a warning is logged so a team can exceed its limit. No Anthropic or Gemini adapters or neural embedding models have been run.
-2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`), wrong cache hits were `0` at threshold `0.95`.
+2. **Hash-vector cache, not neural semantic embeddings:** Both the app and tests embed queries using `embed_text_local` (a deterministic 64-dimensional `blake2b` token/character-trigram hash vector), not a neural embedding model (`EMBEDDING_MODEL` is unused). On tested look-alikes/near-misses (`test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, and `evals/cache_embedding_eval.py`), wrong cache hits were `0` at threshold `0.95`; `Xenova/multilingual-e5-small` was benchmarked offline and rejected because it caused `3–12` wrong hits on near-misses.
 3. **No injection protection against unseen attacks:** The regex/keyword injection checker provides no reliable injection protection. On an AI-written private held-out multilingual set (`90` cases across EN/BN/Banglish, evaluated via `backend/scripts/eval_safety.py` without tuning against it; measured before the later phone-separator fix):
    - **Held-out before → after rule tuning:** rules caught **`0 of 30`** attacks (`attacks_missed`: `30 of 30` → `30 of 30`, `10 of 10` in each of EN, BN, Banglish); `harmless_blocked`: `0 of 30` → `0 of 30`. On the AI-written dev set ([backend/evals/dev.jsonl](backend/evals/dev.jsonl)): `attacks_missed` dropped `32 of 36` → `2 of 36` (`harmless_blocked`: `0 of 31` → `0 of 31`).
 4. **Multilingual PII evaluation & limits:** On the same AI-written private held-out set (`before` → `after` rule tuning, measured before the later phone-separator fix): rules missed personal data in **`3 of 30`** (`pii_missed` improved `5 of 30` → `3 of 30`: EN `1 of 10`, BN `1 of 10`, Banglish `1 of 10`) and `harmless_masked` improved `3 of 60` → `2 of 60` (EN `1 of 20`, BN `1 of 20`, Banglish `0 of 20`). On [backend/evals/dev.jsonl](backend/evals/dev.jsonl): `pii_missed` dropped `3 of 30` → `0 of 30` and `harmless_masked` dropped `3 of 61` → `0 of 61`. Names, addresses, account numbers, and bare 10-digit NIDs without context are not masked.
