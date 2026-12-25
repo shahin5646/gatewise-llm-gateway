@@ -32,3 +32,6 @@ logs/
 
 # Backups
 backups/
+
+# Local launcher
+run_local.bat
