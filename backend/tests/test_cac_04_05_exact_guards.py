@@ -117,6 +117,37 @@ def test_cac_05_guard_signature_distinguishes_numbers_dates_and_negations() -> N
     )
 
 
+def test_cac_05_cache_normalization_variants_and_near_misses() -> None:
+    from app.cache.store import embed_text_local
+
+    def _cosine(a: str, b: str) -> float:
+        va, vb = embed_text_local(a), embed_text_local(b)
+        return sum(x * y for x, y in zip(va, vb, strict=True))
+
+    # Formatting, Unicode, punctuation, comma, and Bangla/ASCII digit variants match.
+    for q1, q2 in (
+        ("What is the send money fee?", "what   is  the  send  money  fee?!"),
+        ("Daily limit is 25,000 BDT.", "Daily limit is 25000 BDT!"),
+        ("সেন্ড মানি চার্জ ৫০০ টাকা?", "সেন্ড  মানি চার্জ 500 টাকা।"),
+        ("দৈনিক সীমা ২৫,০০০ টাকা।", "দৈনিক সীমা 25000 টাকা!"),
+        ("send money charge 500 taka?", "send  money charge ৫০০ taka?!"),
+        ("cash-out fee koto?", "cash out fee koto!"),
+    ):
+        assert build_guard_signature(q1) == build_guard_signature(q2)
+        assert _cosine(q1, q2) >= 0.95
+
+    # Different numbers/negations/products still fail either guard or threshold.
+    for q1, q2 in (
+        ("Daily limit is 5,000 BDT.", "Daily limit is 25,000 BDT."),
+        ("What is the send money fee?", "What is the cash-out fee?"),
+        ("সেন্ড মানি চার্জ কত?", "ক্যাশ আউট চার্জ কত?"),
+    ):
+        hits = build_guard_signature(q1) == build_guard_signature(q2) and (
+            _cosine(q1, q2) >= 0.95
+        )
+        assert not hits
+
+
 @pytest.mark.integration
 @pytest.mark.anyio
 async def test_cac_04_05_near_miss_cases_miss_in_qdrant(

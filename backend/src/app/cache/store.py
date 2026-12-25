@@ -106,10 +106,24 @@ def build_guard_signature(text: str) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+_ZERO_WIDTH_CACHE_RE = re.compile(r"[\u200b-\u200d\ufeff\u2060]")
+_NUMERIC_COMMA_RE = re.compile(r"(?<=\d),(?=\d)")
+_CACHE_PUNCT_RE = re.compile(r"\.(?!\d)|(?<!\d)\.|[^\w\u0980-\u09FF.%]+")
+
+
+def _normalize_cache_text(text: str) -> str:
+    """Normalize Unicode, Bangla digits, numeric commas, punctuation, and spacing."""
+    cleaned = unicodedata.normalize("NFKC", text).translate(_BANGLA_TO_ASCII)
+    cleaned = _ZERO_WIDTH_CACHE_RE.sub("", cleaned).lower()
+    cleaned = _NUMERIC_COMMA_RE.sub("", cleaned)
+    cleaned = _CACHE_PUNCT_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
 def embed_text_local(text: str) -> list[float]:
     """Deterministic unit vector for offline/mock semantic cache checks."""
     buckets = [0.0] * VECTOR_SIZE
-    normalized = " ".join(text.lower().split())
+    normalized = _normalize_cache_text(text)
     tokens = normalized.split()
     features = list(tokens)
     for i in range(max(0, len(normalized) - 2)):
