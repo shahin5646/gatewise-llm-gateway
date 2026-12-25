@@ -99,3 +99,60 @@ def test_pii_01_masks_system_history_and_user_fields() -> None:
         "user0011@example.org",
         "0000000006",
     }
+
+
+def test_pii_02_masks_phone_groupings_and_unicode_dashes_in_ascii_and_bangla() -> None:
+    from app.replies import check_and_mask_reply
+
+    variants = [
+        "01700000000",
+        "01700 000000",
+        "017 0000 0000",
+        "01700-000000",
+        "017-0000-0000",
+        "01700-000-000",
+        "0170-000-0000",
+        "017\u20110000\u20110000",
+        "017\u20130000\u20130000",
+        "+8801700000000",
+        "+880 17-0000-0000",
+        "+880 17\u20110000\u20110000",
+        "+880 17\u20130000\u20130000",
+        "০১৭০০০০০০০০",
+        "০১৭০০ ০০০০০০",
+        "০১৭ ০০০০ ০০০০",
+        "০১৭০০-০০০০০০",
+        "০১৭-০০০০-০০০০",
+        "০১৭০০-০০০-০০০",
+        "০১৭০-০০০-০০০০",
+        "০১৭\u2011০০০০\u2011০০০০",
+        "০১৭\u2013০০০০\u2013০০০০",
+        "+৮৮০১৭০০০০০০০০",
+        "+৮৮০ ১৭-০০০০-০০০০",
+        "+৮৮০ ১৭\u2011০০০০\u2011০০০০",
+        "+৮৮০ ১৭\u2013০০০০\u2013০০০০",
+    ]
+    for number in variants:
+        masked, mapping = mask_text(f"Contact {number} please.")
+        assert number not in masked, f"Missed input phone: {number!r}"
+        assert list(mapping.values()) == [number]
+        assert next(iter(mapping)).startswith("<<PHONE_")
+
+    # Replies use the same mask_text path.
+    reply_masked = check_and_mask_reply("Call ০১৭\u2011০০০০\u2011০০০০.", {})
+    assert "০১৭\u2011০০০০\u2011০০০০" not in reply_masked
+
+    # Negative checks: amounts, lists of numbers, TrxIDs, and NIDs stay untouched/NID.
+    safe_texts = [
+        "Fee is 50000 BDT or 150000000 taka.",
+        "Codes: 100 200 300 400 and 12-34-56-78.",
+        "TrxID 1234567890123 and ref id 9876543210123.",
+    ]
+    for text in safe_texts:
+        masked, mapping = mask_text(text)
+        assert masked == text
+        assert mapping == {}
+
+    nid_masked, nid_mapping = mask_text("NID is 1990123456789.")
+    assert "1990123456789" not in nid_masked
+    assert next(iter(nid_mapping)).startswith("<<NID_")

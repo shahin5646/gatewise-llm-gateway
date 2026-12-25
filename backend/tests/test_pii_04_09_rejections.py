@@ -58,7 +58,13 @@ def test_pii_04_card_numbers_and_labelled_secrets_detected() -> None:
     secret_samples = [
         "Card 4111 1111 1111 1111 was charged twice.",
         "Card 4111-1111-1111-1111",
+        "Card 4111\u20111111\u20111111\u20111111",
+        "Card 4111\u20131111\u20131111\u20131111",
+        "Card 4111\u22121111\u22121111\u22121111",
         "কার্ড ৪১১১ ১১১১ ১১১১ ১১১১",
+        "কার্ড ৪১১১\u2011১১১১\u2011১১১১\u2011১১১১",
+        "কার্ড ৪১১১\u2013১১১১\u2013১১১১\u2013১১১১",
+        "কার্ড ৪১১১\u2212১১১১\u2212১১১১\u2212১১১১",
         "My OTP is 000000, check why it fails.",
         "আমার পিন 0000, লগইন হচ্ছে না।",
         "password: mySecret99",
@@ -67,17 +73,22 @@ def test_pii_04_card_numbers_and_labelled_secrets_detected() -> None:
     ]
     for sample in secret_samples:
         assert contains_secret(sample), f"missed secret: {sample}"
+        msg = {"role": "user", "content": sample}
         with pytest.raises(GatewayError) as exc_info:
-            reject_secrets([{"role": "user", "content": sample}])
+            reject_secrets([msg])
         assert exc_info.value.status_code == 400
         assert exc_info.value.code == "secret_detected"
+        assert msg["content"] == sample
 
 
 def test_pii_04_non_luhn_nids_and_benign_text_not_rejected() -> None:
     safe_samples = [
         "NID: 0000000000007",
+        "NID: 1990\u20111234\u201156789",
         "জাতীয় পরিচয়পত্র ০০০০০০০০০০০০০০০০৮",
+        "TrxID 1234\u20115678\u201190123",
         "Refund of ৳1500000000000 is pending.",
+        "Amount 50000\u201360000 BDT.",
         "I forgot my password, how do I reset it?",
     ]
     for sample in safe_samples:

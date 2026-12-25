@@ -5,6 +5,11 @@ import re
 from app.errors import GatewayError
 from app.masking.masker import BANGLA_TO_LATIN
 
+_SECRET_NORMALIZE: dict[int, int | str] = {
+    **BANGLA_TO_LATIN,
+    **str.maketrans("\u2010\u2011\u2012\u2013\u2014\u2212", "------"),
+}
+
 CARD_CANDIDATE_RE = re.compile(r"(?<!\d)\d(?:[\s-]?\d){12,18}(?!\d)")
 
 # PII-04: match labelled PIN/OTP/password/CVV in English, Bangla, and Banglish.
@@ -36,7 +41,7 @@ def luhn_valid(digits: str) -> bool:
 
 def contains_secret(text: str) -> bool:
     """Return True if text contains a Luhn-valid card or labelled PIN/OTP/password."""
-    normalised = text.translate(BANGLA_TO_LATIN)
+    normalised = text.translate(_SECRET_NORMALIZE)
     for match in CARD_CANDIDATE_RE.finditer(normalised):
         digits = re.sub(r"[\s-]", "", match.group(0))
         if luhn_valid(digits):
