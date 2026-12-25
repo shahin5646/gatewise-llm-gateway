@@ -73,6 +73,18 @@ def test_rte_05_auto_routes_cheap_for_simple_and_strong_when_unsure() -> None:
             "clean",
             False,
         ),
+        (
+            "complex_bn_compare",
+            [{"role": "user", "content": "দুই অ্যাকাউন্টের তুলনা করে বলুন।"}],
+            "clean",
+            False,
+        ),
+        (
+            "complex_banglish",
+            [{"role": "user", "content": "keno amar limit kome gese?"}],
+            "clean",
+            False,
+        ),
     ]
     for label, msgs, verdict, req_json in unsure_cases:
         chosen = route_model(
@@ -84,6 +96,20 @@ def test_rte_05_auto_routes_cheap_for_simple_and_strong_when_unsure() -> None:
             require_json=req_json,
         )
         assert chosen == "mock-strong", f"Expected strong for {label}"
+
+
+def test_rte_05_offline_routing_eval_30_cases() -> None:
+    import sys
+    from pathlib import Path
+
+    evals_dir = str(Path(__file__).resolve().parents[1] / "evals")
+    if evals_dir not in sys.path:
+        sys.path.insert(0, evals_dir)
+    import routing_eval  # type: ignore[import-not-found]
+
+    summary = routing_eval.evaluate_routing()
+    assert summary["total"] == 30
+    assert summary["correct"] == 30
 
 
 @pytest.mark.anyio

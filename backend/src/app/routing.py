@@ -7,8 +7,9 @@ from app.db.models import Team
 from app.providers.adapter import PINNED_MODELS, resolve_provider_spec
 
 _COMPLEX_SIGNAL_RE = re.compile(
-    r"\b(?:dispute|fraud|refund|legal|chargeback|compare|explain\s+why)\b|"
-    r"(?:বিবাদ|প্রতারণা|ফেরত|কেন)",
+    r"\b(?:dispute|fraud|refund|legal|chargeback|compare|explain\s+why|"
+    r"bibad|protorona|ferot|keno|tulona|bujhai|obhijog)\b|"
+    r"(?:বিবাদ|প্রতারণা|ফেরত|কেন|তুলনা|অভিযোগ)",
     re.IGNORECASE,
 )
 
