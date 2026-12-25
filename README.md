@@ -14,7 +14,7 @@ All company details, customer scenarios, and test data in this repository are ma
 - **Multi-team throughput (`mock`):** `345.88 req/s`, `p95 = 36.35 ms` (`4` workers, `10` VUs, `5` teams, `0.00%` errors); `1` team misses `100 ms` (`120.56 ms`) due to `budget_periods` row locking ([load-test-report.md](docs/load-test-report.md)).
 - **Live Groq & real failover (`real`):** On 25 Dec 2026 against `openai/gpt-oss-20b`, `7 of 18` multilingual prompts returned `200 OK` (`p50 = 485 ms`; all `11` `502 bad_reply` failures used the full `200`-token test limit, so truncation is the likely cause, unconfirmed), and `1` closed-port primary failed over to Groq in `provider_attempts` (`200 OK`, `2858 ms`).
 - **Multilingual PII & injection limits (`mock` / eval):** `0 of 30` PII misses on [dev.jsonl](backend/evals/dev.jsonl) and `3 of 30` on the AI-written private held-out set; regex injection rules caught **`0 of 30`** held-out attacks (`11 of 30` caught with ONNX `prompt-injection-guard-small` at `0.85`: `8/10` EN, `1/10` BN, `2/10` Banglish, `0/30` harmless blocked); `untrusted_documents` framing, canary hex, and `allowed_domains` checked.
-- **CI & tests (`mock` + local containers):** `163` automated tests, `ruff`, and `pyright` pass in GitHub Actions on every push with no live provider calls.
+- **CI & tests (`mock` + local containers):** `164` automated tests, `ruff`, and `pyright` pass in GitHub Actions on every push with no live provider calls.
 
 > **Test scope:** Automated tests and load benchmarks use the in-process **mock provider** (`mock` / `mock-backup`) and `httpx.MockTransport` stubs; live runs used Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`). No cost savings or answer quality claims are made.
 
@@ -31,6 +31,7 @@ POSTGRES_PASSWORD=change-me-postgres-password
 REDIS_PASSWORD=change-me-redis-password
 QDRANT_API_KEY=change-me-qdrant-api-key
 GRAFANA_ADMIN_PASSWORD=change-me-grafana-password
+DASHBOARD_DB_PASSWORD=change-me-dashboard-db-password
 ```
 
 Copy `backend/.env.example` to `backend/.env` (`127.0.0.1` avoids Windows IPv6 localhost delays):
@@ -125,7 +126,8 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/chat/completions" 
   -Headers @{ Authorization = "Bearer $($key.api_key)"; "X-Cache-Safe" = "true" } -ContentType "application/json" `
   -Body '{"model":"mock-model","messages":[{"role":"user","content":"What is the send-money fee?"}],"max_tokens":64}' | ConvertTo-Json -Depth 5
 
-# 5. Start and open Grafana (username: admin, password: your GRAFANA_ADMIN_PASSWORD)
+# 5. Initialize the read-only gateway_grafana role, start Grafana, and open it
+# (username: admin, password: your GRAFANA_ADMIN_PASSWORD)
 docker compose --profile stage3 up -d grafana
 Start-Process "http://127.0.0.1:3000"
 ```
@@ -168,7 +170,7 @@ flowchart TD
 | Opt-in Qdrant hash-vector cache | Team/app-isolated Qdrant cache (`X-Cache-Safe: true`) using deterministic 64-dim `blake2b` token/trigram hashing (`embed_text_local`), context hash, and number/date/negation guards | `test_cac_01_02_03_isolation.py`, `test_cac_04_05_exact_guards.py`, `test_cac_06_07_fail_02.py`, `test_cac_08_manual_clear.py` (`0` wrong hits on tested near-misses at `0.95`) |
 | Routing, failover & circuit breakers | `auto` or explicit model routing, bounded retries/failover, Redis circuit breakers; shared OpenAI-compatible HTTP path (`groq` `openai/gpt-oss-20b` + `openai` base URL/auth/usage parsing) | `test_rte_01_04_06_provider_adapter.py`, `test_rte_02_03_failover_and_helpers.py`, `test_rte_05_08_routing.py`, `test_rte_07_circuit_breaker.py` (`mock`), `evals/routing_eval.py` (`28/30` → `30/30` offline on EN/BN/Banglish after adding Bangla/Banglish complexity terms; real cost savings/quality unmeasured), plus `1` `real` closed-port-to-Groq failover on 25 Dec 2026 |
 | SSE streaming (`stream=true`) | Rolling-buffer checks for split placeholders, PII, canary, and domains; full-reply buffering for `require_json` and `approved_numbers`; pre-first-byte failover; disconnect-safe settlement | `test_fail_05_streaming.py`, `test_ord_01_chat.py` (`mock` / `50` parallel streams / real TCP disconnect), plus `1` `real` live Groq SSE stream (`116` prompt / `28` completion tokens, `0.002137 BDT`) |
-| Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `gateway_dashboard_ro` role, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
+| Logs, alerts & Grafana provisioning | Metadata-only `request_logs` / `provider_attempts`, 90-day UTC purge, alert evaluation, audit log, `gateway_grafana` / `gateway_dashboard_ro` read-only roles, Grafana JSON/YAML provisioning | `test_log_01_to_05_request_logs.py`, `test_pii_08_log_07_retention_access.py`, `test_acc_10_12_log_08_dashboard.py`, `test_log_09_10_alerts_audit.py` |
 | GPG-encrypted PostgreSQL backups | `scripts/backup_postgres.sh` (restore via `gpg`/`psql` in [docs/architecture.md](docs/architecture.md)) | `scripts/test_backup.sh`, `scripts/test_backup_fail.sh` |
 
 ## Measured Results

@@ -6,10 +6,10 @@ datasources:
     type: postgres
     access: proxy
     url: postgres:5432
-    user: gateway
+    user: gateway_grafana
     database: gateway
     secureJsonData:
-      password: $POSTGRES_PASSWORD
+      password: $DASHBOARD_DB_PASSWORD
     jsonData:
       sslmode: disable
       postgresVersion: 1700

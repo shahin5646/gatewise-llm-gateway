@@ -76,4 +76,5 @@ jobs:
           QDRANT_API_KEY: ci-qdrant-api-key
           ADMIN_TOKEN: ci-admin-token-value
           USD_TO_BDT_RATE: "124.96"
+          DASHBOARD_DB_PASSWORD: ci-dashboard-db-password
         run: uv run python scripts/check.py
