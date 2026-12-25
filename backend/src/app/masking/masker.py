@@ -6,10 +6,10 @@ import secrets
 BANGLA_TO_LATIN = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_PHONE_SEP = r"[\s\-\u2010-\u2014\u2212]?"
+_PHONE_SEP = r"[\s.\-\u2010-\u2014\u2212]?"
 # PII-02: match mobile numbers before 13-digit NIDs so 8801XXXXXXXXX is PHONE.
 PHONE_RE = re.compile(
-    rf"(?<!\d)(?:\+?880{_PHONE_SEP}0?1|01)[3-9](?:{_PHONE_SEP}\d){{8}}(?!\d)"
+    rf"(?<!\d)(?:\+?880{_PHONE_SEP}\(?0?1|\(?01)[3-9](?:\)?{_PHONE_SEP}\d){{8}}(?!\d)"
 )
 NID_13_17_RE = re.compile(r"(?<!\d)(?:\d{17}|\d{13})(?!\d)")
 # PII-02, D5: require NID context for 10-digit numbers to avoid masking amounts.
