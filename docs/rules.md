@@ -106,8 +106,8 @@ flowchart TD
   *Why: stored replies can hold unmasked names.*
 - [ ] **PII-09** Reject images, files and tool calls for now. #stage1
   *Why: text masking does not cover them safely.*
-- [ ] **PII-10** Document that names, addresses and account numbers are not masked. #stage1
-  *Why: nobody should assume full protection.*
+- [ ] **PII-10** Document that names and addresses are not masked, and apart from numbers already covered by phone, 12-digit Rocket, or 13/17-digit NID rules, only account numbers directly after a known label are masked. #stage1
+  *Why: nobody should assume unlabelled bank accounts, names, or addresses are protected.*
 
 ---
 
@@ -199,7 +199,7 @@ flowchart TD
 - [ ] **LOG-01** Log team, app, model, tokens, time, cost and cache status for every request. #stage1
   *Why: spending and problems must be traceable.*
 - [ ] **LOG-02** Do not log prompt or reply text. #stage1
-  *Why: names, addresses and account numbers are not masked.*
+  *Why: names, addresses, and unlabelled 8–12 or 14–16 digit account numbers are not masked.*
 - [ ] **LOG-03** Record every provider attempt, including retries and disconnects. #stage1
   *Why: they may still be billed.*
 - [ ] **LOG-04** Log rejected requests with the reason, without their content. #stage1

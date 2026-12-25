@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from app.masking import mask_messages, mask_text
+from app.masking import mask_messages, mask_text, restore_placeholders
 
 GOLDEN_YAML = (
     Path(__file__).resolve().parents[1] / "evals" / "datasets" / "golden_v0.yaml"
@@ -163,3 +163,72 @@ def test_pii_02_masks_phone_groupings_and_unicode_dashes_in_ascii_and_bangla() -
     nid_masked, nid_mapping = mask_text("NID is 1990123456789.")
     assert "1990123456789" not in nid_masked
     assert next(iter(nid_mapping)).startswith("<<NID_")
+
+
+def test_pii_02_masks_labelled_accounts_and_preserves_phone_type() -> None:
+    account_cases = [
+        ("Use a/c 12345678 today.", "12345678"),
+        ("Send to ac no 108.101.12345.", "108.101.12345"),
+        ("Check ac no. 108-101-12345.", "108-101-12345"),
+        ("Verify acc 1234 5678 90123.", "1234 5678 90123"),
+        (
+            "Acct #1234\u20135678\u20139012\u201334567 failed.",
+            "1234\u20135678\u20139012\u201334567",
+        ),
+        ("Account no: 0120000000012 pending.", "0120000000012"),
+        ("Bank account: 00991122334455667 ready.", "00991122334455667"),
+        ("Hisab number 123456789012 check.", "123456789012"),
+        ("হিসাব নম্বর ১২৩৪-৫৬৭৮-৯০১২৩ দেখুন।", "১২৩৪-৫৬৭৮-৯০১২৩"),
+        ("আমার একাউন্ট ১২৩৪৫৬৭৮৯০ যাচাই করুন।", "১২৩৪৫৬৭৮৯০"),
+        ("ব্যাংক অ্যাকাউন্ট নম্বর ১২৩৪৫৬৭৮৯০১২৩", "১২৩৪৫৬৭৮৯০১২৩"),
+        ("account number 12345678901", "12345678901"),
+        ("my account number is 12345678901", "12345678901"),
+        ("A/C-12345678901", "12345678901"),
+        ("A/C - 12345678901", "12345678901"),
+        ("Account no -12345678901", "12345678901"),
+        ("a/c no. 12345678901", "12345678901"),
+        ("হিসাব নম্বর হলো ১২৩৪৫৬৭৮৯০১", "১২৩৪৫৬৭৮৯০১"),
+    ]
+    for text, target in account_cases:
+        masked, mapping = mask_text(text)
+        assert target not in masked, f"Missed account {target!r} in {text!r}"
+        assert list(mapping.values()) == [target]
+        placeholder = next(iter(mapping))
+        assert placeholder.startswith("<<ACCOUNT_")
+        assert restore_placeholders(masked, mapping) == text
+
+    # Valid mobile numbers keep PHONE type even directly after an account label.
+    mobile_labelled_cases = [
+        ("Account no: 01700000001", "01700000001"),
+        ("bKash acc: 01700-000001", "01700-000001"),
+        ("একাউন্ট ০১৭০০০০০০০১", "০১৭০০০০০০০১"),
+        ("Account no: +880 1700-000001", "+880 1700-000001"),
+        ("Account no: 8801700000001", "8801700000001"),
+    ]
+    for text, phone_val in mobile_labelled_cases:
+        masked, mapping = mask_text(text)
+        assert phone_val not in masked
+        assert list(mapping.values()) == [phone_val]
+        assert next(iter(mapping)).startswith("<<PHONE_")
+        assert restore_placeholders(masked, mapping) == text
+
+
+def test_pii_02_masks_12_digit_rocket_numbers_with_and_without_label() -> None:
+    rocket_cases = [
+        ("Transfer to 017000000001.", "017000000001"),
+        ("Rocket 01700-000000-1 failed.", "01700-000000-1"),
+        ("Send 01700 000000 1 now.", "01700 000000 1"),
+        ("Send to 01700.000000.1 now.", "01700.000000.1"),
+        ("রকেট ০১৭০০০০০০০০১", "০১৭০০০০০০০০১"),
+        ("পাঠান ০১৭০০-০০০০০০-১", "০১৭০০-০০০০০০-১"),
+        ("Account no: 017000000001", "017000000001"),
+        ("Rocket acc: 01700-000000-1", "01700-000000-1"),
+        ("হিসাব নম্বর ০১৭০০-০০০০০০-১", "০১৭০০-০০০০০০-১"),
+    ]
+    for text, target in rocket_cases:
+        masked, mapping = mask_text(text)
+        assert target not in masked, f"Rocket not masked cleanly in {text!r}"
+        assert "-1" not in masked, f"Trailing check digit leaked in {masked!r}"
+        assert list(mapping.values()) == [target]
+        assert next(iter(mapping)).startswith("<<ACCOUNT_")
+        assert restore_placeholders(masked, mapping) == text

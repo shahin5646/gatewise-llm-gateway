@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from app.errors import GatewayError
-from app.masking.masker import restore_placeholders
+from app.masking.masker import pii_stream_hold_index, restore_placeholders
 from app.providers.mock import MockProviderResult
 from app.replies.checks import (
     CANARY_HEX_BYTES,
@@ -87,6 +87,12 @@ class StreamGuardBuffer:
                 return min(limit, orig_indices[pos])
         return limit
 
+    def _last_ws_end(self, limit: int) -> int:
+        for idx in range(limit - 1, -1, -1):
+            if self.pending[idx].isspace():
+                return idx + 1
+        return 0
+
     def _safe_split_index(self) -> int:
         if len(self.pending) <= self.lookback:
             return 0
@@ -99,18 +105,20 @@ class StreamGuardBuffer:
             limit = open_idx
 
         limit = self._canary_prefix_hold_index(limit)
+        limit = pii_stream_hold_index(self.pending, limit)
         if limit <= 0:
+            if len(self.pending) >= _MAX_UNBROKEN_TOKEN_CHARS:
+                raise GatewayError(status_code=502, code="bad_reply")
             return 0
 
-        # Hold back the trailing non-whitespace token so long URLs/emails/domains
-        # are checked intact; fail closed if an unbroken token exceeds 2048 chars.
-        ws_idx = -1
-        for idx in range(limit - 1, -1, -1):
-            if self.pending[idx].isspace():
-                ws_idx = idx + 1
-                break
-        if ws_idx > 0:
-            return ws_idx
+        # Hold back the trailing non-whitespace token and ensure backing up to
+        # whitespace never splits a multi-word PII context span; fail closed past limit.
+        ws_idx = self._last_ws_end(limit)
+        while ws_idx > 0:
+            adjusted = pii_stream_hold_index(self.pending, ws_idx)
+            if adjusted >= ws_idx:
+                return ws_idx
+            ws_idx = self._last_ws_end(adjusted) if adjusted > 0 else 0
         if len(self.pending) >= _MAX_UNBROKEN_TOKEN_CHARS:
             raise GatewayError(status_code=502, code="bad_reply")
         return 0

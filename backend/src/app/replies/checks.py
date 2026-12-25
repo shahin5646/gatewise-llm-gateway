@@ -17,8 +17,8 @@ CANARY_HEX_BYTES = 8
 _CANARY_STRIP_RE = re.compile(r"[\s-]+")
 
 COMPLETE_PLACEHOLDER_RE = re.compile(r"<<[^<>\n]+>>")
-BROKEN_OPEN_RE = re.compile(r"<<\s*(?:PHONE|NID|EMAIL)(?:_|\b)")
-BROKEN_CLOSE_RE = re.compile(r"(?:PHONE|NID|EMAIL)_[0-9a-f]+_\d*>>")
+BROKEN_OPEN_RE = re.compile(r"<<\s*(?:PHONE|NID|EMAIL|ACCOUNT)(?:_|\b)")
+BROKEN_CLOSE_RE = re.compile(r"(?:PHONE|NID|EMAIL|ACCOUNT)_[0-9a-f]+_\d*>>")
 
 # REP-03: reject active script/HTML/unsafe URI schemes in untrusted model replies.
 UNSAFE_REPLY_PATTERNS: tuple[re.Pattern[str], ...] = (

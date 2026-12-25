@@ -125,3 +125,46 @@ def test_pii_02_03_nid_and_unlabelled_13_17_after_trx_or_amount_still_masked() -
         assert must_keep in masked, f"Over-masked {must_keep} in: {text}"
         assert must_mask not in masked, f"Missed {must_mask} in: {text}"
         assert list(mapping.values()) == [must_mask]
+
+
+def test_pii_03_account_rules_do_not_mask_non_accounts_or_decimals() -> None:
+    must_keep = [
+        "Please accept 12345678 immediately.",
+        "Accepted 1234567890 for settlement.",
+        "Unlabelled 108.101.12345 should stay.",
+        "Account no: 12345678.50",
+        "Account 12345678.50 BDT balance.",
+        "Account limit is 50000000 BDT.",
+        "What is the daily limit for your account? 50000000",
+        "Account no: 50000000 BDT",
+        "Account: 12345678 টাকা",
+        "Account: 1,50,00,000 BDT",
+        "Account TrxID 1234567890123",
+        "Account opened 2026-12-25",
+        "Account 2026-12-25",
+        "Account 25.12.2026",
+        "Account no: 1234567",
+        "Account no: 123456789012345678",
+        "Account balance: -12345678",
+        "Account: -12345678 BDT",
+        "হিসাব ৫০০০০০০০ টাকা",
+        "Call 01700000001.\n1. Open the app.",
+        "Call 01700000001 2 times",
+    ]
+    for text in must_keep:
+        masked, mapping = mask_text(text)
+        if "01700000001" in text:
+            assert list(mapping.values()) == ["01700000001"]
+            assert "\n1. Open the app." in masked or " 2 times" in masked
+        else:
+            assert masked == text, f"Unexpectedly masked: {text!r} -> {masked!r}"
+            assert mapping == {}
+
+    # Mixed account followed by a space-separated date or amount masks only the account.
+    masked_amt, map_amt = mask_text("Account no 12345678 500 BDT")
+    assert "500 BDT" in masked_amt
+    assert list(map_amt.values()) == ["12345678"]
+
+    masked_date, map_date = mask_text("Account no 12345678 2026-12-25")
+    assert "2026-12-25" in masked_date
+    assert list(map_date.values()) == ["12345678"]

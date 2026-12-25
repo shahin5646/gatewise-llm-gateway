@@ -22,7 +22,8 @@ def test_rep_02_masks_new_pii_in_reply_before_restore() -> None:
     _, mapping = mask_messages([{"role": "user", "content": "Call 01300000001"}])
     own_placeholder = next(iter(mapping))
     raw_reply = (
-        f"Called {own_placeholder}; also contact 01400000009 or user0099@example.com."
+        f"Called {own_placeholder}; also contact 01400000009, "
+        "user0099@example.com, or a/c 108.101.12345."
     )
 
     checked = check_and_mask_reply(raw_reply, mapping)
@@ -31,14 +32,17 @@ def test_rep_02_masks_new_pii_in_reply_before_restore() -> None:
     assert "01300000001" in restored
     assert "01400000009" not in restored
     assert "user0099@example.com" not in restored
+    assert "108.101.12345" not in restored
+    assert "<<ACCOUNT_" in restored
 
 
 def test_rep_02_rejects_unknown_placeholder() -> None:
     _, mapping = mask_messages([{"role": "user", "content": "Call 01300000001"}])
-    with pytest.raises(GatewayError) as exc_info:
-        check_and_mask_reply("Use <<PHONE_deadbeef_1>>.", mapping)
-    assert exc_info.value.status_code == 502
-    assert exc_info.value.code == "bad_reply"
+    for unknown in ("Use <<PHONE_deadbeef_1>>.", "Use <<ACCOUNT_deadbeef_1>>."):
+        with pytest.raises(GatewayError) as exc_info:
+            check_and_mask_reply(unknown, mapping)
+        assert exc_info.value.status_code == 502
+        assert exc_info.value.code == "bad_reply"
 
 
 def test_rep_02_rejects_broken_placeholders() -> None:
@@ -47,6 +51,9 @@ def test_rep_02_rejects_broken_placeholders() -> None:
         "Broken <<PHONE_abcd1234_1 without end",
         "Broken PHONE_abcd1234_1>> without start",
         "Broken <<NID",
+        "Broken <<ACCOUNT_abcd1234_1 without end",
+        "Broken ACCOUNT_abcd1234_1>> without start",
+        "Broken <<ACCOUNT",
     ):
         with pytest.raises(GatewayError) as exc_info:
             check_and_mask_reply(broken, mapping)

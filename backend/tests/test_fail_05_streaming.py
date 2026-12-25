@@ -814,3 +814,60 @@ async def test_fail_05_real_server_client_disconnect_settles_and_logs_once(
                     "DELETE FROM teams WHERE id = %s", (team_id,)
                 )
             await async_engine.dispose()
+
+
+def test_fail_05_split_account_placeholder_and_raw_accounts_every_boundary() -> None:
+    canary = "deadbeef01234567"
+
+    # 1. Split <<ACCOUNT_...>> placeholder at every boundary and 1-char steps.
+    acct_mapping = {"<<ACCOUNT_abcd1234_1>>": "108.101.12345"}
+    text_ph = "Use <<ACCOUNT_abcd1234_1>> for settlement."
+    for split in range(1, len(text_ph)):
+        buf = StreamGuardBuffer(mapping=acct_mapping, canary_hex=canary)
+        out = buf.feed(text_ph[:split]) + buf.feed(text_ph[split:])
+        out += buf.finalize("mock-model", "stop")
+        assert out == "Use 108.101.12345 for settlement."
+
+    # 2. Long (>48-char) labelled accounts, Bangla accounts, dotted accounts, and
+    #    12-digit Rocket numbers tested at EVERY split and 1-char boundary.
+    long_spaced_acct = (
+        "Please check bank account   number   is: "
+        "1234-5678-9012-34567 for settlement today."
+    )
+    account_texts = [
+        (long_spaced_acct, "1234-5678-9012-34567"),
+        ("হিসাব নম্বর: ১২৩৪-৫৬৭৮-৯০১২-৩৪৫৬৭ যাচাই করুন।", "১২৩৪-৫৬৭৮-৯০১২-৩৪৫৬৭"),
+        ("Transfer to a/c: 108.101.12345 right now.", "108.101.12345"),
+        ("Account no: 12345678. Next item follows soon.", "12345678"),
+        ("Send to 01700-000000-1 right now.", "01700-000000-1"),
+        ("account number 12345678901 ok", "12345678901"),
+        ("my account number is 12345678901 ok", "12345678901"),
+        ("A/C-12345678901 ok", "12345678901"),
+        ("A/C - 12345678901 ok", "12345678901"),
+        ("Account no -12345678901 ok", "12345678901"),
+        ("a/c no. 12345678901 ok", "12345678901"),
+        ("হিসাব নম্বর হলো ১২৩৪৫৬৭৮৯০১ ঠিক", "১২৩৪৫৬৭৮৯০১"),
+        ("Account no -12345678901", "12345678901"),
+        ("হিসাব নম্বর হলো ১২৩৪৫৬৭৮৯০১", "১২৩৪৫৬৭৮৯০১"),
+    ]
+    for raw_text, secret in account_texts:
+        for split in range(1, len(raw_text)):
+            buf = StreamGuardBuffer(mapping={}, canary_hex=canary)
+            out = buf.feed(raw_text[:split]) + buf.feed(raw_text[split:])
+            out += buf.finalize("mock-model", "stop")
+            assert secret not in out, f"Leaked {secret!r} at split={split}"
+            assert "<<ACCOUNT_" in out
+
+        buf_char = StreamGuardBuffer(mapping={}, canary_hex=canary)
+        out_char = "".join(buf_char.feed(ch) for ch in raw_text)
+        out_char += buf_char.finalize("mock-model", "stop")
+        assert secret not in out_char
+        assert "<<ACCOUNT_" in out_char
+
+    # 3. Trailing 'accept' context holdback does not misclassify or fail.
+    safe_buf = StreamGuardBuffer(mapping={}, canary_hex=canary)
+    safe_out = "".join(
+        safe_buf.feed(ch) for ch in "Please accept 12345678 for the request today."
+    )
+    safe_out += safe_buf.finalize("mock-model", "stop")
+    assert safe_out == "Please accept 12345678 for the request today."
