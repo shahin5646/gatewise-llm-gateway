@@ -16,7 +16,31 @@
           {
             "matcher": { "id": "byName", "options": "team_name" },
             "properties": [
-              { "id": "custom.width", "value": 240 }
+              { "id": "custom.width", "value": 235 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "period_key" },
+            "properties": [
+              { "id": "custom.width", "value": 100 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "spent_bdt" },
+            "properties": [
+              { "id": "custom.width", "value": 95 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "reserved_bdt" },
+            "properties": [
+              { "id": "custom.width", "value": 110 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "budget_limit_bdt" },
+            "properties": [
+              { "id": "custom.width", "value": 140 }
             ]
           }
         ]
@@ -70,6 +94,35 @@
       "title": "Failures & Rejections",
       "type": "table",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 8 },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "status_code" },
+            "properties": [
+              { "id": "custom.width", "value": 110 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "reject_reason" },
+            "properties": [
+              { "id": "custom.width", "value": 130 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "injection_status" },
+            "properties": [
+              { "id": "custom.width", "value": 130 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "total" },
+            "properties": [
+              { "id": "custom.width", "value": 70 }
+            ]
+          }
+        ]
+      },
       "targets": [
         {
           "rawSql": "SELECT status_code, COALESCE(reject_reason, 'none') AS reject_reason, injection_status, COUNT(*) AS total FROM v_dashboard_failures WHERE $__timeFilter(created_at) GROUP BY status_code, reject_reason, injection_status ORDER BY total DESC;",
@@ -79,7 +132,7 @@
     },
     {
       "id": 5,
-      "title": "Cache Hit Rate",
+      "title": "Cache Hit Rate (of all requests)",
       "type": "stat",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 8 },
       "fieldConfig": {

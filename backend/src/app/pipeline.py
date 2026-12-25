@@ -174,7 +174,7 @@ async def run_chat_pipeline(
     cache_status = "miss"
     status_code = 200
     reject_reason: str | None = None
-    injection_status = "clean"
+    injection_status = "not_checked"
     attempts: list[AttemptRecord] = []
     rate_used = (
         settings.usd_to_bdt_rate
@@ -255,6 +255,8 @@ async def run_chat_pipeline(
                         request_id,
                         ",".join(assessment.matched_rules),
                     )
+                else:
+                    injection_status = "clean"
 
                 # 7. Semantic cache lookup (CAC-01..CAC-05)
                 cache_eligible = is_cache_eligible(cache_safe, mapping)

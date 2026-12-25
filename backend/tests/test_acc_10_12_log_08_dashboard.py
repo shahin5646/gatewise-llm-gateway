@@ -62,9 +62,14 @@ def test_acc_10_dashboard_requires_login_and_has_no_passwords() -> None:
             f"panel {pid} missing $__timeFilter"
         )
     assert panels[1]["fieldConfig"]["overrides"][0]["matcher"]["options"] == "team_name"
+    p1_cols = {ov["matcher"]["options"] for ov in panels[1]["fieldConfig"]["overrides"]}
+    assert "budget_limit_bdt" in p1_cols
     assert panels[3]["fieldConfig"]["defaults"]["unit"] == "ms"
     steps = panels[3]["fieldConfig"]["defaults"]["thresholds"]["steps"]
     assert all(s["color"] != "red" for s in steps)
+    p4_cols = {ov["matcher"]["options"] for ov in panels[4]["fieldConfig"]["overrides"]}
+    assert "total" in p4_cols
+    assert "of all requests" in panels[5]["title"]
     assert panels[5]["fieldConfig"]["defaults"]["unit"] == "percent"
 
 
