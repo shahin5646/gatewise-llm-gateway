@@ -48,9 +48,9 @@ GROQ_API_KEY=
 GROQ_BASE_URL=https://api.groq.com/openai/v1
 GROQ_MAX_OUTPUT_TOKENS=500
 GROQ_INPUT_TOKEN_OVERHEAD=200
-# Notional price; see Groq pricing page (https://groq.com/pricing)
-GROQ_INPUT_USD_PER_1M=0.075
-GROQ_OUTPUT_USD_PER_1M=0.30
+# Price per 1M tokens (https://console.groq.com/docs/model/openai/gpt-oss-20b)
+GROQ_INPUT_USD_PER_1M=0.17
+GROQ_OUTPUT_USD_PER_1M=0.36
 ANTHROPIC_API_KEY=
 GEMINI_API_KEY=
 LOCAL_MODEL_URL=
@@ -188,7 +188,7 @@ Measured on commit `46c54a7` on a local Windows laptop. A later rerun of the sam
 
 ### Live Groq & Failover Results (`real provider`)
 
-Measured on **25 December 2026** against Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`, `max_tokens=200`, `6` req/min) through the local gateway:
+Measured on **25 December 2026** against Groq (`openai/gpt-oss-20b`, `reasoning_effort="low"`, `max_tokens=200`, `6` req/min) through the local gateway. *(Note: the cost figures below and in the earlier `evals/` scripts were recorded using the older configured rates of `$0.075` input / `$0.30` output per 1M tokens before updating the gateway defaults to `$0.17` / `$0.36` per [Groq's model card](https://console.groq.com/docs/model/openai/gpt-oss-20b).)*
 
 - **18 made-up prompts (`6` EN, `6` BN, `6` Banglish, `MAX_RETRIES=0`):**
   - **Outcomes:** `7 of 18` returned `200 OK`; `11 of 18` returned `502 bad_reply`. All `11` failures used the full `200`-token test limit (`completion_tokens = 200`, while all `7` `200 OK` calls used `< 200`), so truncation (`finish_reason="length"`) is the likely cause, unconfirmed because `finish_reason` is not stored in `request_logs`.

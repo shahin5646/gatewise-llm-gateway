@@ -22,9 +22,9 @@ class Settings(BaseSettings):
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_max_output_tokens: int = 500
     groq_input_token_overhead: int = 200
-    # Notional price; see Groq pricing page (https://groq.com/pricing).
-    groq_input_usd_per_1m: Decimal = Decimal("0.075")
-    groq_output_usd_per_1m: Decimal = Decimal("0.30")
+    # Price per 1M tokens; see https://console.groq.com/docs/model/openai/gpt-oss-20b.
+    groq_input_usd_per_1m: Decimal = Decimal("0.17")
+    groq_output_usd_per_1m: Decimal = Decimal("0.36")
     anthropic_api_key: str = ""
     gemini_api_key: str = ""
     local_model_url: str = ""
@@ -185,14 +185,14 @@ class Settings(BaseSettings):
     @classmethod
     def _default_empty_groq_input_price(cls, value: object) -> object:
         if value == "" or value is None:
-            return Decimal("0.075")
+            return Decimal("0.17")
         return value
 
     @field_validator("groq_output_usd_per_1m", mode="before")
     @classmethod
     def _default_empty_groq_output_price(cls, value: object) -> object:
         if value == "" or value is None:
-            return Decimal("0.30")
+            return Decimal("0.36")
         return value
 
     @field_validator("usd_to_bdt_rate", mode="before")

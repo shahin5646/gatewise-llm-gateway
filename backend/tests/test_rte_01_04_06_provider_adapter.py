@@ -1079,6 +1079,7 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
     monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
 
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         usd_to_bdt_rate=rate,
         groq_api_key="gsk_test_secret_123",
         groq_base_url="https://api.groq.com/openai/v1",
@@ -1116,8 +1117,8 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
         est_in + 200,
         500,
         rate,
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
     )
     assert reserved[0] == expected_res_500
 
@@ -1139,8 +1140,8 @@ async def test_rte_03_06_groq_headers_body_cap_and_budget_reservation(
         est_in + 200,
         120,
         rate,
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
     )
     assert reserved[1] == expected_res_120
 
@@ -1228,6 +1229,7 @@ async def test_rte_03_groq_empty_reply_and_missing_usage_conservative_billing(
 
     monkeypatch.setattr(pipeline, "call_provider", _call_with_transport)
     settings = Settings(
+        _env_file=None,  # type: ignore[call-arg]
         usd_to_bdt_rate=rate,
         groq_api_key="gsk_test_secret_123",
         max_retries=0,
@@ -1255,8 +1257,8 @@ async def test_rte_03_groq_empty_reply_and_missing_usage_conservative_billing(
         est_in,
         200,
         rate,
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
     )
 
     # 2. Empty reply -> rejected 502 bad_reply, conservative billing still settled.
@@ -1280,8 +1282,8 @@ async def test_rte_03_groq_empty_reply_and_missing_usage_conservative_billing(
         10,
         0,
         rate,
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
     )
 
 
@@ -2009,6 +2011,7 @@ async def test_acc_07_logs_warning_and_records_real_usage_when_billed_exceeds_re
             request_id=str(uuid.uuid4()),
             body_bytes=32,
             settings=Settings(
+                _env_file=None,  # type: ignore[call-arg]
                 usd_to_bdt_rate=rate,
                 groq_api_key="gsk_test_key",
                 groq_input_token_overhead=200,
@@ -2021,7 +2024,7 @@ async def test_acc_07_logs_warning_and_records_real_usage_when_billed_exceeds_re
         500,
         1,
         rate,
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
     )
     assert "billed_exceeded_reservation" in caplog.text

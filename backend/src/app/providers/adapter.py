@@ -69,9 +69,9 @@ PINNED_MODELS: dict[str, ProviderSpec] = {
         provider="groq",
         pinned_model="openai/gpt-oss-20b",
         endpoint_url="",
-        # Notional price; see Groq pricing page (https://groq.com/pricing).
-        input_usd_per_1m=Decimal("0.075"),
-        output_usd_per_1m=Decimal("0.30"),
+        # Price per 1M tokens; see https://console.groq.com/docs/model/openai/gpt-oss-20b.
+        input_usd_per_1m=Decimal("0.17"),
+        output_usd_per_1m=Decimal("0.36"),
         reasoning_effort="low",
     ),
 }

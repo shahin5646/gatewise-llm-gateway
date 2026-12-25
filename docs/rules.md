@@ -252,7 +252,7 @@ Set each one before testing it.
 | Rate and request size limits | ACC-06 | 60 requests/min per app; 65536 bytes max request |
 | Maximum output length | ACC-08 | 1024 tokens |
 | Retry limit and timeouts | RTE-04 | 1 retry (max 2 attempts), 30s per-attempt timeout, 45s total timeout across attempts |
-| Groq (`openai/gpt-oss-20b`) | RTE-03, RTE-06 | Base URL from `GROQ_BASE_URL` (`https://api.groq.com/openai/v1`), `max_completion_tokens` capped at `500`, `reasoning_effort=low`; notional price USD `0.075` input / `0.30` output per 1M tokens ([Groq pricing](https://groq.com/pricing)) |
+| Groq (`openai/gpt-oss-20b`) | RTE-03, RTE-06 | Base URL from `GROQ_BASE_URL` (`https://api.groq.com/openai/v1`), `max_completion_tokens` capped at `500`, `reasoning_effort=low`; USD `0.17` input / `0.36` output per 1M tokens ([Groq model card](https://console.groq.com/docs/model/openai/gpt-oss-20b)) |
 | Budget period | LOG-06 | calendar month, resets 00:00 on the 1st, Asia/Dhaka |
 | Log retention | LOG-07 | 90 days (min 31 days; unsettled requests skipped; automatic UTC purge at startup and every 24h) |
 | Backup retention | PII-08 | 14 days (GPG public-key encrypted PostgreSQL dumps; Qdrant excluded) |
