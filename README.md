@@ -19,7 +19,7 @@ Teams calling LLM providers directly can accidentally send customer mobile numbe
 - **Fail-closed outages & open cache:** PostgreSQL outages in auth/budget return `503 check_unavailable` ([test_fail_03_safe_errors.py](backend/tests/test_fail_03_safe_errors.py)), Redis stop/restart returns `503` then recovers to `200` ([test_redis_restart.py](loadtests/test_redis_restart.py)), and if the cache fails, the request goes to the provider.
 - **Failover, circuit breakers & SSE checks:** Pre-first-byte failover, Redis circuit breakers, and rolling-buffer stream checks pass with mock providers ([test_rte_07_circuit_breaker.py](backend/tests/test_rte_07_circuit_breaker.py), [test_fail_05_streaming.py](backend/tests/test_fail_05_streaming.py)).
 - **Multi-team throughput (`gateway only, mock provider, local laptop`):** `345.88 req/s` (`p95 = 36.35 ms`) across `5` teams / `4` workers, while `1` team misses `100 ms` at `120.56 ms` ([load-test-report.md](docs/load-test-report.md)).
-- **CI suite (`mock` + local containers):** `168` automated tests, `ruff`, and `pyright` pass in GitHub Actions with no live provider calls ([ci.yml](.github/workflows/ci.yml)).
+- **CI suite (`mock` + local containers):** `173` automated tests, `ruff`, and `pyright` pass in GitHub Actions with no live provider calls ([ci.yml](.github/workflows/ci.yml)).
 
 ![Grafana dashboard](docs/images/dashboard.png)
 *Grafana dashboard with local demo traffic against the mock provider*
@@ -139,7 +139,7 @@ uv run python scripts/check.py
 
 ## Repository Map & Docs
 
-- [backend/](backend/) — FastAPI gateway (`src/app/`), Alembic migrations, `pytest` suite (`168` tests), and `evals/`
+- [backend/](backend/) — FastAPI gateway (`src/app/`), Alembic migrations, `pytest` suite (`173` tests), and `evals/`
 - [loadtests/](loadtests/) — `k6` script and Python concurrency/outage runners
 - [dashboard/](dashboard/) — Grafana provisioning for PostgreSQL datasource, panels, and alerts
 - [scripts/](scripts/) — GPG-encrypted PostgreSQL backup/restore and test scripts

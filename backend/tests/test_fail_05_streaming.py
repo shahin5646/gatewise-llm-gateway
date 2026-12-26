@@ -871,3 +871,379 @@ def test_fail_05_split_account_placeholder_and_raw_accounts_every_boundary() -> 
     )
     safe_out += safe_buf.finalize("mock-model", "stop")
     assert safe_out == "Please accept 12345678 for the request today."
+
+
+@pytest.mark.anyio
+async def test_fail_02_stream_cache_lookup_failure_logs_safely_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    auth = _dummy_auth()
+    recorded_logs: list[dict[str, object]] = []
+    settled_costs: list[Decimal] = []
+    session_factory = _make_fake_session_factory(
+        recorded_logs, settled_costs, monkeypatch
+    )
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(
+            return_value=AsyncMock(id=uuid.uuid4(), reserved_bdt=Decimal("0.05"))
+        ),
+    )
+    monkeypatch.setattr(
+        provider_adapter, "is_circuit_open", AsyncMock(return_value=False)
+    )
+    fake_qdrant = MagicMock(close=AsyncMock())
+    monkeypatch.setattr(pipeline, "get_qdrant_client", lambda _s: fake_qdrant)
+    monkeypatch.setattr(
+        pipeline,
+        "lookup_cache",
+        AsyncMock(side_effect=RuntimeError("qdrant-secret-boom")),
+    )
+    monkeypatch.setattr(pipeline, "save_cache", AsyncMock(return_value=None))
+
+    req_id = str(uuid.uuid4())
+    with caplog.at_level(logging.WARNING):
+        resp = await run_chat_stream_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                stream=True,
+                messages=[ChatMessage(role="user", content="What is the fee?")],
+            ),
+            request_id=req_id,
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=Decimal("100")),
+            session=AsyncMock(info={}, add=MagicMock()),
+            session_factory=session_factory,
+            cache_safe=True,
+            redis_client=AsyncMock(),
+        )
+        out = "".join([_as_str(c) async for c in resp.body_iterator])
+
+    assert "[DONE]" in out
+    assert f"cache_unavailable request_id={req_id} exc_type=RuntimeError" in caplog.text
+    assert "qdrant-secret-boom" not in caplog.text
+    assert fake_qdrant.close.await_count == 2
+
+
+@pytest.mark.anyio
+async def test_cac_03_stream_cache_saves_checked_masked_content_not_raw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = _dummy_auth()
+    recorded_logs: list[dict[str, object]] = []
+    settled_costs: list[Decimal] = []
+    session_factory = _make_fake_session_factory(
+        recorded_logs, settled_costs, monkeypatch
+    )
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(
+            return_value=AsyncMock(id=uuid.uuid4(), reserved_bdt=Decimal("0.05"))
+        ),
+    )
+    monkeypatch.setattr(
+        provider_adapter, "is_circuit_open", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        pipeline, "get_qdrant_client", lambda _s: MagicMock(close=AsyncMock())
+    )
+    monkeypatch.setattr(pipeline, "lookup_cache", AsyncMock(return_value=None))
+    save_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(pipeline, "save_cache", save_mock)
+
+    async def _pii_stream(
+        model: str, _messages: list[dict[str, str]]
+    ) -> AsyncIterator[ProviderStreamEvent]:
+        spec = ProviderSpec(provider="mock", pinned_model=model)
+        yield ProviderStreamEvent(spec=spec, delta="Please call 01700000001 ")
+        yield ProviderStreamEvent(
+            spec=spec,
+            delta="for support right now.",
+            finish_reason="stop",
+            prompt_tokens=5,
+            completion_tokens=6,
+        )
+
+    monkeypatch.setattr(provider_adapter, "call_mock_stream_provider", _pii_stream)
+
+    resp = await run_chat_stream_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="auto",
+            stream=True,
+            messages=[ChatMessage(role="user", content="Who do I call?")],
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=Settings(usd_to_bdt_rate=Decimal("100")),
+        session=AsyncMock(info={}, add=MagicMock()),
+        session_factory=session_factory,
+        cache_safe=True,
+        redis_client=AsyncMock(),
+    )
+    out = "".join([_as_str(c) async for c in resp.body_iterator])
+
+    assert "[DONE]" in out
+    assert "01700000001" not in out
+    save_mock.assert_awaited_once()
+    saved_reply = save_mock.call_args.kwargs["reply"]
+    assert "01700000001" not in saved_reply.content
+    assert "<<PHONE_" in saved_reply.content
+
+
+@pytest.mark.anyio
+async def test_cac_07_stream_cache_passes_configured_ttl_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = _dummy_auth()
+    recorded_logs: list[dict[str, object]] = []
+    settled_costs: list[Decimal] = []
+    session_factory = _make_fake_session_factory(
+        recorded_logs, settled_costs, monkeypatch
+    )
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(
+            return_value=AsyncMock(id=uuid.uuid4(), reserved_bdt=Decimal("0.05"))
+        ),
+    )
+    monkeypatch.setattr(
+        provider_adapter, "is_circuit_open", AsyncMock(return_value=False)
+    )
+    monkeypatch.setattr(
+        pipeline, "get_qdrant_client", lambda _s: MagicMock(close=AsyncMock())
+    )
+    monkeypatch.setattr(pipeline, "lookup_cache", AsyncMock(return_value=None))
+    save_mock = AsyncMock(return_value=None)
+    monkeypatch.setattr(pipeline, "save_cache", save_mock)
+
+    resp = await run_chat_stream_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="auto",
+            stream=True,
+            messages=[ChatMessage(role="user", content="What is the fee?")],
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=Settings(usd_to_bdt_rate=Decimal("100"), cache_ttl_seconds=1234),
+        session=AsyncMock(info={}, add=MagicMock()),
+        session_factory=session_factory,
+        cache_safe=True,
+        redis_client=AsyncMock(),
+    )
+    out = "".join([_as_str(c) async for c in resp.body_iterator])
+
+    assert "[DONE]" in out
+    save_mock.assert_awaited_once()
+    assert save_mock.call_args.kwargs["ttl_seconds"] == 1234
+
+
+@pytest.mark.anyio
+async def test_fail_05_stream_closes_qdrant_client_after_lookup_and_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth = _dummy_auth()
+    recorded_logs: list[dict[str, object]] = []
+    settled_costs: list[Decimal] = []
+    session_factory = _make_fake_session_factory(
+        recorded_logs, settled_costs, monkeypatch
+    )
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(
+            return_value=AsyncMock(id=uuid.uuid4(), reserved_bdt=Decimal("0.05"))
+        ),
+    )
+    monkeypatch.setattr(
+        provider_adapter, "is_circuit_open", AsyncMock(return_value=False)
+    )
+    created_clients: list[MagicMock] = []
+
+    def _make_qdrant(_s: Settings) -> MagicMock:
+        client = MagicMock(close=AsyncMock())
+        created_clients.append(client)
+        return client
+
+    monkeypatch.setattr(pipeline, "get_qdrant_client", _make_qdrant)
+    monkeypatch.setattr(pipeline, "lookup_cache", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline,
+        "save_cache",
+        AsyncMock(side_effect=RuntimeError("qdrant-save-failed")),
+    )
+
+    resp = await run_chat_stream_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="auto",
+            stream=True,
+            messages=[ChatMessage(role="user", content="What is the fee?")],
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=Settings(usd_to_bdt_rate=Decimal("100")),
+        session=AsyncMock(info={}, add=MagicMock()),
+        session_factory=session_factory,
+        cache_safe=True,
+        redis_client=AsyncMock(),
+    )
+    out = "".join([_as_str(c) async for c in resp.body_iterator])
+
+    assert "[DONE]" in out
+    assert len(created_clients) == 2
+    assert created_clients[0].close.await_count == 1
+    assert created_clients[1].close.await_count == 1
+
+
+@pytest.mark.anyio
+async def test_fail_05_stream_unexpected_error_500_vs_disconnect_499(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    auth = _dummy_auth()
+    recorded_logs: list[dict[str, object]] = []
+    settled_costs: list[Decimal] = []
+    session_factory = _make_fake_session_factory(
+        recorded_logs, settled_costs, monkeypatch
+    )
+    monkeypatch.setattr(pipeline, "authenticate_app_key", AsyncMock(return_value=auth))
+    monkeypatch.setattr(pipeline, "acquire_request_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(pipeline, "enforce_rate_limit", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        pipeline, "mark_request_succeeded", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline, "release_failed_request_id", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "reserve_budget",
+        AsyncMock(
+            return_value=AsyncMock(id=uuid.uuid4(), reserved_bdt=Decimal("0.05"))
+        ),
+    )
+    monkeypatch.setattr(
+        provider_adapter, "is_circuit_open", AsyncMock(return_value=False)
+    )
+
+    # 1. Unexpected RuntimeError during streaming -> 500 internal_error + SSE error.
+    async def _crashing_stream(
+        model: str, _messages: list[dict[str, str]]
+    ) -> AsyncIterator[ProviderStreamEvent]:
+        spec = ProviderSpec(provider="mock", pinned_model=model)
+        yield ProviderStreamEvent(spec=spec, delta="First chunk before crash. " * 2)
+        raise RuntimeError("secret-provider-boom")
+
+    monkeypatch.setattr(provider_adapter, "call_mock_stream_provider", _crashing_stream)
+    req_id = str(uuid.uuid4())
+    with caplog.at_level(logging.ERROR):
+        resp_err = await run_chat_stream_pipeline(
+            auth_header="Bearer gw_dummy",
+            payload=ChatCompletionRequest(
+                model="auto",
+                stream=True,
+                messages=[ChatMessage(role="user", content="Hi")],
+            ),
+            request_id=req_id,
+            body_bytes=32,
+            settings=Settings(usd_to_bdt_rate=Decimal("100")),
+            session=AsyncMock(info={}, add=MagicMock()),
+            session_factory=session_factory,
+            redis_client=AsyncMock(),
+        )
+        out_err = "".join([_as_str(c) async for c in resp_err.body_iterator])
+
+    assert "event: error" in out_err
+    assert '"status_code": 500' in out_err
+    assert '"code": "internal_error"' in out_err
+    assert "secret-provider-boom" not in out_err
+    assert "secret-provider-boom" not in caplog.text
+    assert f"stream_unhandled_error request_id={req_id}" in caplog.text
+    assert len(recorded_logs) == 1
+    assert recorded_logs[0]["status_code"] == 500
+    assert recorded_logs[0]["reject_reason"] == "internal_error"
+    assert len(settled_costs) == 1
+    assert settled_costs[0] > Decimal("0")
+
+    # 2. Real client disconnect mid-stream -> still 499 client_disconnected + settled.
+    recorded_logs.clear()
+    settled_costs.clear()
+
+    async def _slow_stream(
+        model: str, _messages: list[dict[str, str]]
+    ) -> AsyncIterator[ProviderStreamEvent]:
+        spec = ProviderSpec(provider="mock", pinned_model=model)
+        yield ProviderStreamEvent(spec=spec, delta="First chunk before cancel. " * 2)
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(provider_adapter, "call_mock_stream_provider", _slow_stream)
+    resp_disc = await run_chat_stream_pipeline(
+        auth_header="Bearer gw_dummy",
+        payload=ChatCompletionRequest(
+            model="auto",
+            stream=True,
+            messages=[ChatMessage(role="user", content="Hi")],
+        ),
+        request_id=str(uuid.uuid4()),
+        body_bytes=32,
+        settings=Settings(usd_to_bdt_rate=Decimal("100")),
+        session=AsyncMock(info={}, add=MagicMock()),
+        session_factory=session_factory,
+        redis_client=AsyncMock(),
+    )
+    gen = resp_disc.body_iterator
+    async for _ in gen:
+        break
+    await gen.aclose()  # type: ignore[attr-defined]
+    assert len(recorded_logs) == 1
+    assert recorded_logs[0]["status_code"] == 499
+    assert recorded_logs[0]["reject_reason"] == "client_disconnected"
+    assert len(settled_costs) == 1
+    assert settled_costs[0] > Decimal("0")

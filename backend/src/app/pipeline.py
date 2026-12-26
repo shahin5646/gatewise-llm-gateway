@@ -795,16 +795,27 @@ async def run_chat_stream_pipeline(
                         messages=masked_messages,
                     )
                     cache_guard_sig = build_guard_signature(query_text)
+                    cached = None
                     qdrant = get_qdrant_client(settings)
-                    cached = await lookup_cache(
-                        qdrant,
-                        team_id=auth.team.id,
-                        app_id=auth.app.id,
-                        query_text=query_text,
-                        context_hash=cache_context_hash,
-                        guard_signature=cache_guard_sig,
-                        score_threshold=settings.cache_similarity_threshold,
-                    )
+                    try:
+                        cached = await lookup_cache(
+                            qdrant,
+                            team_id=auth.team.id,
+                            app_id=auth.app.id,
+                            query_text=query_text,
+                            context_hash=cache_context_hash,
+                            guard_signature=cache_guard_sig,
+                            score_threshold=settings.cache_similarity_threshold,
+                        )
+                    except Exception as exc:
+                        # FAIL-02: skip cache on failure and continue to provider.
+                        logger.warning(
+                            "cache_unavailable request_id=%s exc_type=%s",
+                            request_id,
+                            type(exc).__name__,
+                        )
+                    finally:
+                        await qdrant.close()
                     if cached is not None:
                         validate_allowed_links(
                             cached.content,
@@ -1072,7 +1083,48 @@ async def run_chat_stream_pipeline(
         last_finish_reason: str | None = None
         seen_prompt_tokens: int | None = None
         seen_completion_tokens: int | None = None
+        emitted_parts: list[str] = []
         settled = False
+
+        def _compute_interrupted_cost() -> Decimal:
+            nonlocal prompt_tokens, completion_tokens, price_in_usd, price_out_usd
+            if seen_prompt_tokens is not None or seen_completion_tokens is not None:
+                prompt_tokens = seen_prompt_tokens or est_input_tokens
+                completion_tokens = seen_completion_tokens or max(
+                    1, (len(guard.accumulated) + 3) // 4
+                )
+                price_in_usd, price_out_usd = get_model_prices(used_model, settings)
+                assert settings.usd_to_bdt_rate is not None
+                billed = compute_cost_bdt(
+                    prompt_tokens,
+                    completion_tokens,
+                    settings.usd_to_bdt_rate,
+                    input_usd_per_1m=price_in_usd,
+                    output_usd_per_1m=price_out_usd,
+                )
+            elif guard.accumulated:
+                prompt_tokens = est_input_tokens
+                completion_tokens = max(1, (len(guard.accumulated) + 3) // 4)
+                price_in_usd, price_out_usd = get_model_prices(used_model, settings)
+                assert settings.usd_to_bdt_rate is not None
+                billed = compute_cost_bdt(
+                    prompt_tokens,
+                    completion_tokens,
+                    settings.usd_to_bdt_rate,
+                    input_usd_per_1m=price_in_usd,
+                    output_usd_per_1m=price_out_usd,
+                )
+            else:
+                billed = Decimal("0")
+            total = _with_unknown_attempt_charges(
+                billed,
+                single_attempt_bdt,
+                reservation.reserved_bdt,
+                attempts,
+            )
+            if any(a.may_have_reached_provider for a in attempts) and total == 0:
+                total = min(reservation.reserved_bdt, single_attempt_bdt)
+            return total
 
         try:
             async for ev in stream_provider(
@@ -1096,6 +1148,7 @@ async def run_chat_stream_pipeline(
                 if ev.delta:
                     safe_chunk = guard.feed(ev.delta)
                     if safe_chunk:
+                        emitted_parts.append(safe_chunk)
                         if not sent_role:
                             yield _sse_chunk(request_id, used_model, role="assistant")
                             sent_role = True
@@ -1106,6 +1159,7 @@ async def run_chat_stream_pipeline(
                 yield _sse_chunk(request_id, used_model, role="assistant")
                 sent_role = True
             if tail:
+                emitted_parts.append(tail)
                 yield _sse_chunk(request_id, used_model, content=tail)
 
             # Usage fallback if provider omitted usage in the stream.
@@ -1159,8 +1213,8 @@ async def run_chat_stream_pipeline(
 
             # Cache save only when complete (finish_reason=="stop") and all checks pass.
             if cache_eligible and cache_context_hash and cache_guard_sig:
+                qdrant = get_qdrant_client(settings)
                 try:
-                    qdrant = get_qdrant_client(settings)
                     await save_cache(
                         qdrant,
                         team_id=auth.team.id,
@@ -1170,10 +1224,11 @@ async def run_chat_stream_pipeline(
                         guard_signature=cache_guard_sig,
                         reply=CachedReply(
                             model=used_model,
-                            content=guard.accumulated,
+                            content="".join(emitted_parts),
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                         ),
+                        ttl_seconds=settings.cache_ttl_seconds,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -1181,6 +1236,8 @@ async def run_chat_stream_pipeline(
                         request_id,
                         type(exc).__name__,
                     )
+                finally:
+                    await qdrant.close()
         except GatewayError as exc:
             stream_status = exc.status_code
             stream_reject = exc.code
@@ -1205,46 +1262,23 @@ async def run_chat_stream_pipeline(
                 attempts,
             )
             yield _sse_error_event(exc.status_code, exc.code)
+        except Exception as exc:
+            # PII-07: log request_id and exc_type only; return safe 500 SSE error.
+            logger.error(
+                "stream_unhandled_error request_id=%s exc_type=%s",
+                request_id,
+                type(exc).__name__,
+            )
+            stream_status = 500 if not stream_completed else 200
+            stream_reject = "internal_error" if not stream_completed else None
+            cost_bdt = _compute_interrupted_cost()
+            if not stream_completed:
+                yield _sse_error_event(500, "internal_error")
         except BaseException:
-            # Includes asyncio.CancelledError / client disconnect and unexpected errors.
+            # Real disconnects/cancellations (asyncio.CancelledError, GeneratorExit).
             stream_status = 499 if not stream_completed else 200
             stream_reject = "client_disconnected" if not stream_completed else None
-            if seen_prompt_tokens is not None or seen_completion_tokens is not None:
-                prompt_tokens = seen_prompt_tokens or est_input_tokens
-                completion_tokens = seen_completion_tokens or max(
-                    1, (len(guard.accumulated) + 3) // 4
-                )
-                price_in_usd, price_out_usd = get_model_prices(used_model, settings)
-                assert settings.usd_to_bdt_rate is not None
-                billed_bdt = compute_cost_bdt(
-                    prompt_tokens,
-                    completion_tokens,
-                    settings.usd_to_bdt_rate,
-                    input_usd_per_1m=price_in_usd,
-                    output_usd_per_1m=price_out_usd,
-                )
-            elif guard.accumulated:
-                prompt_tokens = est_input_tokens
-                completion_tokens = max(1, (len(guard.accumulated) + 3) // 4)
-                price_in_usd, price_out_usd = get_model_prices(used_model, settings)
-                assert settings.usd_to_bdt_rate is not None
-                billed_bdt = compute_cost_bdt(
-                    prompt_tokens,
-                    completion_tokens,
-                    settings.usd_to_bdt_rate,
-                    input_usd_per_1m=price_in_usd,
-                    output_usd_per_1m=price_out_usd,
-                )
-            else:
-                billed_bdt = Decimal("0")
-            cost_bdt = _with_unknown_attempt_charges(
-                billed_bdt,
-                single_attempt_bdt,
-                reservation.reserved_bdt,
-                attempts,
-            )
-            if any(a.may_have_reached_provider for a in attempts) and cost_bdt == 0:
-                cost_bdt = min(reservation.reserved_bdt, single_attempt_bdt)
+            cost_bdt = _compute_interrupted_cost()
             raise
         finally:
             if not settled:
