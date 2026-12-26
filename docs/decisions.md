@@ -4,7 +4,7 @@ Short decision records for the key safety, billing, and caching trade-offs in Ga
 
 ---
 
-## DR-1: Reserve Before Calling, Settle After (`BUD-01`, `BUD-02`)
+## DR-1: Reserve Before Calling, Settle After (`ACC-07`, `FAIL-04`, `LOG-06`)
 
 - **Context:** Concurrent requests from the same team can pass a read-only balance check simultaneously and overspend the monthly BDT budget (`Asia/Dhaka` period).
 - **Decision:** Lock the team's `budget_periods` row and commit an estimated reservation (`reserve_budget`) **before** calling any provider, then settle actual usage (`settle_reservation`) in a single final commit alongside `request_logs`.
@@ -24,7 +24,7 @@ Short decision records for the key safety, billing, and caching trade-offs in Ga
 
 ## DR-4: Qdrant Deterministic Hash Vectors + Exact Guards (`CAC-01`..`CAC-07`)
 
-- **Context:** A semantic cache must never return another team's data, must never store raw PII, and must not return a stale/wrong answer for near-miss queries (e.g. changing a number, date, or negation).
+- **Context:** A response cache must never return another team's data, must never store raw PII, and must not return a stale/wrong answer for near-miss queries (e.g. changing a number, date, or negation).
 - **Decision:** Use Qdrant with team/app payload filtering, opt-in `X-Cache-Safe: true` only on unmasked prompts, deterministic 64-dimensional `blake2b` token/character-trigram hash vectors (`embed_text_local`) at threshold `0.95`, plus exact context-hash and number/date/negation mismatch guards.
 - **Trade-off:** Zero external embedding cost and zero added model latency, with `0` wrong hits on tested near-misses (`test_cac_04_05_exact_guards.py`), but no paraphrase/synonym recall compared to neural embeddings (`EMBEDDING_MODEL` is unused).
 
@@ -32,4 +32,4 @@ Short decision records for the key safety, billing, and caching trade-offs in Ga
 
 - **Context:** Regex/keyword input filters miss unseen prompt-injection phrasing (`0 of 30` caught on the AI-written held-out set), so output checks are needed as a second line of defense.
 - **Decision:** Inject a per-request random hex canary into the system message at provider-call time and reject any reply containing it (even with spaces or dashes inserted). Also enforce a per-app exact-hostname `allowed_domains` list (default `[]`) on both live and cached replies, rejecting any other URL, IPv4/IPv6 address, `user@host` trick, IDN homograph, or bare domain (`502 bad_reply`).
-- **Trade-off:** Blocks canary leaks and phishing/exfiltration links even when the input filter misses them, but strict domain/truncation checks (`finish_reason="length"`) rejected `11 of 18` replies in the `max_tokens=200` live Groq run.
+- **Trade-off:** Blocks canary leaks and phishing/exfiltration links even when the input filter misses them, but output checks rejected `11 of 18` replies in the `max_tokens=200` live Groq run (truncation at `200` tokens is the likely, unconfirmed cause; `finish_reason` is not stored in `request_logs`).

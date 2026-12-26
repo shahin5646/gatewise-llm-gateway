@@ -7,7 +7,7 @@ Scripts here reproduce [docs/load-test-report.md](../docs/load-test-report.md) a
 - PostgreSQL, Redis, and Docker (`grafana/k6`) running locally (`docker compose up -d postgres redis`)
 - `backend/.env` configured (or `DATABASE_URL` and `REDIS_URL` set in the environment)
 - Dependencies installed in `backend/.venv` (`cd backend && uv sync`)
-- `loadtests/sitecustomize.py` is kept on `PYTHONPATH` by the 4-worker runners (`run_k6_bench.py --workers 4`, `test_budget_race_4w.py`) so spawned Windows `uvicorn` workers use `WindowsSelectorEventLoopPolicy` (required by `psycopg` async).
+- `loadtests/sitecustomize.py` is kept on `PYTHONPATH` by `run_k6_bench.py`, `test_budget_race_4w.py`, and `test_redis_restart.py` so spawned Windows `uvicorn` processes use `WindowsSelectorEventLoopPolicy` (required by `psycopg` async).
 
 ## Commands
 

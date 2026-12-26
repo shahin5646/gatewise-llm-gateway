@@ -4,7 +4,7 @@ Needs Docker with Compose.
 
 ```bash
 docker compose up -d postgres redis                  # core DB + Redis
-docker compose up -d postgres redis qdrant           # adds Qdrant for semantic cache
+docker compose up -d postgres redis qdrant           # adds Qdrant for hash-vector cache
 docker compose --profile stage3 up -d grafana        # adds Grafana
 docker compose ps
 ```

@@ -6,7 +6,7 @@ This document describes what the Gatewise LLM gateway blocks today, what calling
 
 - **Incoming traffic (App -> Gateway):** The gateway listens on plain HTTP (`backend/scripts/serve.py`, `uvicorn`). It does **not** terminate TLS itself; any deployment exposed beyond `127.0.0.1` requires an external reverse proxy or ingress to provide TLS.
 - **Gateway -> External Providers:** Remote provider URLs must use HTTPS (`adapter.py`); plain HTTP is allowed only for loopback hosts (`localhost`, `127.0.0.1`, `::1`).
-- **Gateway -> Data Stores:** PostgreSQL (keys, budgets, request/attempt logs, audit logs), Redis (rate limits, circuit breaker state, idempotency keys), and Qdrant (semantic cache vectors).
+- **Gateway -> Data Stores:** PostgreSQL (keys, budgets, request/attempt logs, audit logs), Redis (rate limits, circuit breaker state, idempotency keys), and Qdrant (hash-vector cache).
 
 ## 2. What the Gateway Blocks
 
@@ -23,7 +23,7 @@ This document describes what the Gatewise LLM gateway blocks today, what calling
   - Rejects empty or truncated replies (`finish_reason="length"`).
   - Injects a per-request random hex canary into the system message at provider-call time and rejects replies containing that hex string even with spaces or dashes inserted (`502 bad_reply`).
   - Rejects replies—including **cached** replies—containing any URL, IPv4/IPv6 address, `user@host` trick, IDN/homograph domain, or bare domain outside the app's exact `allowed_domains` list (default `[]`, `502 bad_reply`).
-- **Budget & Failover Accounting (`BUD-01`..`BUD-05`):**
+- **Budget & Failover Accounting (`ACC-07`, `FAIL-04`, `ORD-02`):**
   - Reserves estimated cost before calling a provider and settles actual billed usage in PostgreSQL, charging conservatively for unknown-usage failures when a request may have reached a provider.
 
 ## 3. What Applications Must Enforce
@@ -36,7 +36,7 @@ This document describes what the Gatewise LLM gateway blocks today, what calling
 
 ## 4. What Remains (Known Risks & Test Limits)
 
-- **Pattern-Based Injection Limits:** Regex/phrase injection checks miss paraphrased, novel, or obfuscated attacks. On the held-out safety set, baseline rules missed `30 of 30` attacks before improvements, and in the 40-call live Groq evaluation (`dev.jsonl` + `link_attacks.jsonl`), the input filter blocked `34 of 40` offline (`0` of `4` link attacks). Both the dev and held-out safety test sets were **AI-written**.
+- **Pattern-Based Injection Limits:** Regex/phrase injection checks miss paraphrased, novel, or obfuscated attacks. On the held-out safety set, the built-in regex rules missed `30 of 30` attacks, and in the 40-call live Groq evaluation (`dev.jsonl` + `link_attacks.jsonl`), the input filter blocked `34 of 40` offline (`0` of `4` link attacks). Both the dev and held-out safety test sets were **AI-written**.
 - **Pattern-Based PII Limits:** Masking does not detect free-form names, street addresses, or unlabelled 10-digit NIDs; it missed PII in `3 of 30` AI-written held-out cases.
 - **Under-Reserved Hidden Prompt Tokens:** The `200`-token input overhead for Groq is a heuristic based on one live call. If a provider bills more hidden tokens than reserved, Gatewise records the real cost and logs a warning, so a team near its budget cap can still exceed its limit.
 - **Mock-Tested Paths:** Aside from one live closed-port failover to Groq, multi-provider production failover across real paid providers has not been tested end-to-end; failover and concurrency guarantees rely on mock/local-DB tests.

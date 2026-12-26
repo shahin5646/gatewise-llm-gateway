@@ -49,7 +49,7 @@ Run stats: `7765` requests (`129.33/s`), `p50=68.41 ms`, `p95=147.36 ms`, `p99=1
 | Metric | Count | Avg (ms) | `p50` (ms) | `p95` (ms) | `p99` (ms) |
 | --- | --- | --- | --- | --- | --- |
 | `db_conn_wait` (pool checkout) | `15531` | `0.03` | `0.01` | `0.02` | `0.04` |
-| `sql_budget_row_*_update` (`budget_periods`) | `15530` | `24.29` | `16.07` | `73.69` | `113.59` |
+| `sql_budget_row_update` (`budget_periods`) | `15530` | `24.29` | `16.07` | `73.69` | `113.59` |
 | `step_budget_reserve` | `7765` | `35.03` | `27.21` | `85.56` | `122.69` |
 | `step_budget_settle` | `7765` | `26.48` | `18.10` | `77.13` | `117.95` |
 | `step_log_insert` | `7765` | `3.56` | `3.30` | `5.48` | `7.27` |
@@ -66,11 +66,11 @@ Run stats: `7765` requests (`129.33/s`), `p50=68.41 ms`, `p95=147.36 ms`, `p99=1
 ## 4. Safety Verification Under Load / Failure
 
 1. **Redis stop/restart recovery (`1` worker, `RATE_LIMIT_PER_MINUTE=60`):** `200` before stop -> `503 check_unavailable` while stopped -> `200` after Redis restart without restarting `uvicorn`.
-2. **4-worker live 50-request budget race (`4` workers, `USD_TO_BDT_RATE=100.00`, `MAX_OUTPUT_TOKENS=100`, `MAX_RETRIES=1`, `RATE_LIMIT_PER_MINUTE=200`, `budget_limit_bdt=0.103000`):** `4` returned `200`, `46` returned `402`, `0` other errors; `spent_bdt=0.002000 <= 0.103000`, `reserved_bdt=0.000000`.
+2. **4-worker live 50-request budget race (`4` workers, `USD_TO_BDT_RATE=100.00`, `MAX_OUTPUT_TOKENS=100`, default `MAX_RETRIES=1`, `RATE_LIMIT_PER_MINUTE=200`, `budget_limit_bdt=0.103000`):** `4` returned `200`, `46` returned `402`, `0` other errors; `spent_bdt=0.002000 <= 0.103000`, `reserved_bdt=0.000000`.
 3. **Log insert failure test (`test_acc_07_log_insert_failure_never_loses_money`):** If `record_request_log` raises, the transaction rolls back the failed log insert and `settle_reservation` still commits the billed cost (`reserved_bdt=0`, `spent_bdt > 0`).
 
 ## 5. Bottleneck Explanation (Measured)
 
 - **DB connection pool is not the bottleneck:** `db_conn_wait` averaged `0.03 ms` (`p95=0.02 ms`) across `15,531` checkouts.
-- **What is slow on `1` team at `10` VUs:** `sql_budget_row_*_update` on the single `budget_periods` row (`15,530` updates = `2` per request) averaged `24.29 ms` (`p95=73.69 ms`), making `step_budget_reserve` (`avg=35.03 ms, p95=85.56 ms`) and `step_budget_settle` (`avg=26.48 ms, p95=77.13 ms`) account for ~80% of request latency. Every other step combined averages `< 12 ms`.
+- **What is slow on `1` team at `10` VUs:** `sql_budget_row_update` on the single `budget_periods` row (`15,530` updates = `2` per request) averaged `24.29 ms` (`p95=73.69 ms`), making `step_budget_reserve` (`avg=35.03 ms, p95=85.56 ms`) and `step_budget_settle` (`avg=26.48 ms, p95=77.13 ms`) account for ~80% of request latency. Every other step combined averages `< 12 ms`.
 - **Known limit:** Because PostgreSQL serializes `UPDATE budget_periods` on a single team's row across all concurrent requests for that team (and adding `4` workers only shifts `p95` from `136.01 ms` to `120.56 ms` on `1` team while scaling `5` teams to `345.88 req/s` with `p95=36.35 ms`), single-team `10`-VU `p95` (`120.56 ms`) is recorded as a known limit of the current atomic `budget_periods` row-lock design.

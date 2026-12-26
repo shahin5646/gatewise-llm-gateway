@@ -69,7 +69,7 @@ Run over every text field, including system prompts and history (PII-01).
 A reservation is one atomic update in PostgreSQL: it succeeds only if `spent + reserved + estimate <= limit` (FAIL-04). The estimate uses the most expensive allowed model, the maximum output length and all permitted attempts (ACC-07, ACC-08). Settlement replaces it with the billed cost. A job releases reservations left behind by a crash.
 
 Each log row stores the provider price and the BDT exchange rate used (LOG-05):
-- `USD_TO_BDT_RATE` comes from the environment with no default. Planned value: `124.96` (Bangladesh Bank reference rate, 21 December 2026, rounded).
+- `USD_TO_BDT_RATE` comes from the environment with no default. Reference value used in CI and load/eval runs: `124.96` (Bangladesh Bank reference rate, 21 December 2026, rounded).
 - Tests use their own fixed fake rate.
 - `mock-model` test price: USD 1.00 input and USD 2.00 output per 1M tokens (invented test values, not a real provider price).
 - A team budget in BDT is required, with no default.
@@ -83,7 +83,7 @@ Used only when all are true: the app marked the request safe (CAC-01) and nothin
 
 **Then by similarity:** the last user message using `embed_text_local` hash vectors against threshold `0.95` (`CACHE_SIMILARITY_THRESHOLD`) (CAC-06).
 
-Store only replies that passed the checks, with an expiry (CAC-07). If Qdrant or the embedding model fails, continue without the cache (FAIL-02).
+Store only replies that passed the checks, with an expiry (CAC-07). If Qdrant fails, continue without the cache (FAIL-02).
 
 ## 7. Routing and failover (stage 2)
 
@@ -114,7 +114,7 @@ Check user input and document text (INJ-01). Start with written patterns in Engl
 | `audit_logs` | admin action, target, non-secret detail |
 | `alert_events` | fired alert type and scope key |
 
-No table stores prompt or reply text (LOG-02). The semantic cache does store replies; restrict access to it (PII-08).
+No table stores prompt or reply text (LOG-02). The hash-vector cache does store replies; restrict access to it (PII-08).
 
 ### Access control, retention and encrypted backups (PII-08, LOG-07)
 
@@ -141,7 +141,7 @@ No table stores prompt or reply text (LOG-02). The semantic cache does store rep
 
 | Feature | Implementation | Proving Test / Command |
 | --- | --- | --- |
-| Access, limits & request-ID dedup | Per-app hashed revocable keys; Redis sliding-window rate limits, size/token caps, request-ID dedup | `test_acc_01_02_db_keys.py`, `test_acc_03_11_admin.py`, `test_acc_06_08_09_limits.py`, `loadtests/test_redis_restart.py` (`mock` / local DB) |
+| Access, limits & request-ID dedup | Per-app hashed revocable keys; Redis fixed-window rate limits, size/token caps, request-ID dedup | `test_acc_01_02_db_keys.py`, `test_acc_03_11_admin.py`, `test_acc_06_08_09_limits.py`, `loadtests/test_redis_restart.py` (`mock` / local DB) |
 | BDT budgets & atomic reserve/settle | Monthly `Asia/Dhaka` `budget_periods`, pre-call reserve, post-call settle, abandoned-reservation release | `test_acc_07_fail_04_log_06_budget.py`, `test_test_03_isolation_and_concurrency.py`, `loadtests/test_budget_race_4w.py` (`mock`) |
 | PII masking & secret rejection | Regex/context masking for mobile numbers, 12-digit Rocket numbers, labelled 8–17 digit account numbers, 10/13/17-digit NIDs, and emails across EN/BN/Banglish; rejects cards, PINs/OTPs/passwords, images, files, tool calls | `test_pii_01_02_masking.py`..`test_pii_07_10_no_raw_logs.py`, `test_test_03_04_multilingual_masking.py`, `scripts/eval_safety.py` |
 | Pattern-based prompt-injection check & `untrusted_documents` | Regex/keyword classifier (`clear_attack` blocked `403`, `uncertain` flagged, `not_checked` before step 6) plus `<untrusted_document>` framing for `untrusted_documents`; optional offline ONNX detector in `eval_safety.py` | `test_inj_01_injection_checks.py`, `test_inj_02_04_flagging_and_report.py`, `scripts/eval_safety.py` |

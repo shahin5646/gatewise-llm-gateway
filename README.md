@@ -46,7 +46,7 @@ flowchart TD
     SettleLog --> Resp["200 Response"]
 ```
 
-*Failures at steps 1–6, 8a, 9, or 10 fail closed without echoing keys or prompts. Any exit after step 5 settles the budget reservation (`0` before any provider call, actual usage if known, or conservative estimate on unknown-usage failures).*
+*Failures at steps 1–6, 8a, 8b, 9, or 10 fail closed without echoing keys or prompts. Any exit after step 5 settles the budget reservation (`0` before any provider call, actual usage if known, or conservative estimate on unknown-usage failures).*
 
 ## Key Engineering Decisions
 
@@ -135,6 +135,7 @@ uv run python scripts/check.py
 - **Only Groq tested live:** Anthropic, Gemini, and local model adapters are not built; real routing savings across `cheap_model` and `strong_model` are unmeasured (`auto` routing is verified offline only).
 - **Single-team `p95 > 100 ms`:** `10` concurrent users on one team serialize twice on `budget_periods` (`120.56 ms` on `4` workers).
 - **Lost log row on insert failure:** If `request_logs` insert fails on a `200` reply, the log row is rolled back and lost while `settle_reservation` still commits.
+- **No RLS on `provider_attempts`:** `gateway_dashboard_ro` has `SELECT` on `provider_attempts` without row-level security (safe while Grafana uses `app.team_id = 'all'`, not isolated per team).
 - **Approved answers (future work):** Pre-cache approved answers for frequent fee/policy questions are not built yet.
 
 ## Repository Map & Docs
