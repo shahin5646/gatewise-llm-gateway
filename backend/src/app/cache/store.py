@@ -1,4 +1,4 @@
-"""Qdrant-backed semantic cache with opt-in, isolation, and exact guards."""
+"""Qdrant hash-vector cache with opt-in, isolation, and exact guards."""
 
 import hashlib
 import json
@@ -134,7 +134,7 @@ def _normalize_cache_text(text: str) -> str:
 
 
 def embed_text_local(text: str) -> list[float]:
-    """Deterministic unit vector for offline/mock semantic cache checks."""
+    """Deterministic 64-dim blake2b hash vector for the cache."""
     buckets = [0.0] * VECTOR_SIZE
     normalized = _normalize_cache_text(text)
     tokens = normalized.split()
@@ -164,7 +164,7 @@ def get_qdrant_client(settings: Settings) -> AsyncQdrantClient:
 
 
 async def ensure_cache_collection(client: AsyncQdrantClient) -> None:
-    """Ensure semantic cache collection and tenant/guard payload indexes exist."""
+    """Ensure cache collection and tenant/guard payload indexes exist."""
     if await client.collection_exists(CACHE_COLLECTION):
         return
     await client.create_collection(

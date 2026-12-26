@@ -33,7 +33,7 @@ class Settings(BaseSettings):
     # RTE-05, RTE-08: cheap/strong routing models.
     cheap_model: str = "mock-model"
     strong_model: str = "mock-strong"
-    # CAC-01..07, PII-08: Qdrant semantic cache store.
+    # CAC-01..07, PII-08: Qdrant hash-vector cache.
     qdrant_url: str = "http://localhost:6333"
     qdrant_api_key: str = ""
     cache_similarity_threshold: float = 0.95

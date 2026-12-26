@@ -1,4 +1,4 @@
-"""Semantic cache helpers (CAC-01..08)."""
+"""Hash-vector cache helpers (CAC-01..08)."""
 
 from app.cache.store import (
     CACHE_COLLECTION,

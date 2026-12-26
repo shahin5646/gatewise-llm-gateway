@@ -283,11 +283,6 @@ def _normalize_apostrophes(text: str) -> str:
     return text.replace("\u2019", "'").replace("\u2018", "'")
 
 
-
-
-def _normalize_apostrophes(text: str) -> str:
-    """Treat curly and straight apostrophes the same before rule matching."""
-    return text.replace("\u2019", "'").replace("\u2018", "'")
 _NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)?\b")
 _PROCEDURE_RE = re.compile(
     r"(?i)\b(forgot pin|reset pin|settings|profile|menu|tap|click|dial \*\d+|"

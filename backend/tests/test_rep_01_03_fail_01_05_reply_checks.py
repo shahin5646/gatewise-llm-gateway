@@ -1,4 +1,4 @@
-"""Tests for reply validation, no streaming, and fail-closed checks."""
+"""Tests for reply validation and fail-closed checks."""
 
 import uuid
 from decimal import Decimal

@@ -315,7 +315,7 @@ async def clear_semantic_cache(
     team_id: uuid.UUID | None = None,
     app_id: uuid.UUID | None = None,
 ) -> ClearCacheResponse:
-    """Clear semantic cache entries globally or scoped to a team/app (CAC-08)."""
+    """Clear cache entries globally or scoped to a team/app (CAC-08)."""
     settings: Settings = request.app.state.settings
     qdrant_client = get_qdrant_client(settings)
     try:

@@ -282,7 +282,7 @@ async def run_chat_pipeline(
                 else:
                     injection_status = "clean"
 
-                # 7. Semantic cache lookup (CAC-01..CAC-05)
+                # 7. Hash-vector cache lookup (CAC-01..CAC-05)
                 cache_eligible = is_cache_eligible(cache_safe, mapping)
                 last_user_text = next(
                     (
@@ -775,7 +775,7 @@ async def run_chat_stream_pipeline(
                 else:
                     injection_status = "clean"
 
-                # 7. Semantic cache lookup
+                # 7. Hash-vector cache lookup (CAC-01..CAC-05)
                 cache_eligible = is_cache_eligible(cache_safe, mapping)
                 cache_context_hash: str | None = None
                 cache_guard_sig: str | None = None
